@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"teto/internal/config"
@@ -14,6 +15,43 @@ import (
 )
 
 type InitOptions struct{ DryRun bool }
+type AddOptions struct{ DryRun bool }
+
+type AddStatus string
+
+const (
+	AddStatusAdded  AddStatus = "added"
+	AddStatusLinked AddStatus = "linked"
+	AddStatusDryRun AddStatus = "add"
+)
+
+type AddResult struct {
+	Status AddStatus
+	Source string
+	Target string
+}
+
+type AddError struct {
+	Code    int
+	Message string
+	Hint    string
+	Cause   error
+}
+
+func (e *AddError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Cause != nil {
+		return e.Cause.Error()
+	}
+	return ""
+}
+
+func (e *AddError) Unwrap() error { return e.Cause }
 
 func EnsureInit(cfg *config.Config, opts InitOptions) error {
 	if cfg == nil {
@@ -108,6 +146,170 @@ func copyAndRemove(src, dst string) error {
 		return err
 	}
 	return os.Remove(src)
+}
+
+func sourceFilesDir(cfg *config.Config) string {
+	if filepath.Base(filepath.Clean(cfg.SourceDir)) == "files" {
+		return filepath.Clean(cfg.SourceDir)
+	}
+	return filepath.Join(cfg.SourceDir, "files")
+}
+
+func sourceRepoDir(cfg *config.Config) string {
+	if filepath.Base(filepath.Clean(cfg.SourceDir)) == "files" {
+		return filepath.Dir(filepath.Clean(cfg.SourceDir))
+	}
+	return filepath.Clean(cfg.SourceDir)
+}
+
+func AddFile(cfg *config.Config, targetArg string, opts AddOptions) (*AddResult, error) {
+	return addFile(cfg, targetArg, opts, os.Symlink)
+}
+
+func addFile(cfg *config.Config, targetArg string, opts AddOptions, symlinkFunc func(string, string) error) (*AddResult, error) {
+	if cfg == nil {
+		return nil, &AddError{Code: 1, Message: "configuration is required", Hint: "Run teto init"}
+	}
+	repoDir, err := filepath.Abs(sourceRepoDir(cfg))
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot resolve source repository", Hint: "Run teto init", Cause: err}
+	}
+	filesDir, err := filepath.Abs(sourceFilesDir(cfg))
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot resolve source directory", Hint: "Run teto init", Cause: err}
+	}
+	if info, err := os.Stat(repoDir); err != nil || !info.IsDir() {
+		return nil, &AddError{Code: 1, Message: "dotfiles source directory does not exist", Hint: "Run teto init", Cause: err}
+	}
+	if info, err := os.Stat(filesDir); err != nil || !info.IsDir() {
+		return nil, &AddError{Code: 1, Message: "dotfiles files directory does not exist", Hint: "Run teto init", Cause: err}
+	}
+
+	if targetArg == "~" {
+		targetArg = cfg.TargetDir
+	} else if strings.HasPrefix(targetArg, "~/"+string(os.PathSeparator)) || strings.HasPrefix(targetArg, "~/") {
+		targetArg = filepath.Join(cfg.TargetDir, strings.TrimPrefix(targetArg, "~/"))
+	}
+	targetAbs, err := filepath.Abs(targetArg)
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot resolve target path", Hint: "check the path and try again", Cause: err}
+	}
+	targetAbs = filepath.Clean(targetAbs)
+	targetReal, err := filepath.Abs(cfg.TargetDir)
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot resolve target directory", Hint: "check target_dir configuration", Cause: err}
+	}
+	if evaluated, evalErr := filepath.EvalSymlinks(targetReal); evalErr == nil {
+		targetReal = evaluated
+	}
+	relTarget, err := filepath.Rel(targetReal, targetAbs)
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot validate target path", Hint: "check path permissions", Cause: err}
+	}
+	inside := relTarget != ".." && !strings.HasPrefix(relTarget, ".."+string(os.PathSeparator))
+	if !inside {
+		return nil, &AddError{Code: 1, Message: "target is outside target_dir", Hint: "choose a file inside your target directory"}
+	}
+	for _, reserved := range []string{filesDir, cfg.BackupDir} {
+		if reserved == "" {
+			continue
+		}
+		reservedAbs, err := filepath.Abs(reserved)
+		if err == nil {
+			relReserved, err := filepath.Rel(reservedAbs, targetAbs)
+			if err == nil && relReserved != ".." && !strings.HasPrefix(relReserved, ".."+string(os.PathSeparator)) {
+				return nil, &AddError{Code: 1, Message: "target is inside source or backup directory", Hint: "add files from target_dir only"}
+			}
+		}
+	}
+
+	parentReal := filepath.Dir(targetAbs)
+	if evaluated, evalErr := filepath.EvalSymlinks(parentReal); evalErr == nil {
+		parentReal = evaluated
+	}
+	rel, err := filepath.Rel(targetReal, filepath.Join(parentReal, filepath.Base(targetAbs)))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return nil, &AddError{Code: 1, Message: "target is outside target_dir", Hint: "choose a file inside your target directory", Cause: err}
+	}
+	for _, pattern := range cfg.Ignore {
+		matched, err := ignoreMatches(rel, pattern)
+		if err != nil {
+			return nil, &AddError{Code: 1, Message: "invalid ignore pattern", Hint: "check ignore configuration", Cause: err}
+		}
+		if matched {
+			return nil, &AddError{Code: 1, Message: "target is ignored by teto", Hint: "remove the ignore pattern before adding this file"}
+		}
+	}
+	dstAbs := filepath.Join(filesDir, rel)
+
+	info, err := os.Lstat(targetAbs)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, &AddError{Code: 1, Message: "file does not exist", Hint: "check the path and try again"}
+	}
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot inspect target", Hint: "check path permissions", Cause: err}
+	}
+	if info.IsDir() {
+		return nil, &AddError{Code: 1, Message: "directory cannot be added", Hint: "add files inside the directory individually"}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		resolvedTarget, resolveErr := filepath.EvalSymlinks(targetAbs)
+		resolvedDst, dstErr := filepath.EvalSymlinks(dstAbs)
+		if dstErr == nil && resolvedDst == resolvedTarget {
+			return &AddResult{Status: AddStatusLinked, Source: dstAbs, Target: targetAbs}, nil
+		}
+		if errors.Is(resolveErr, os.ErrNotExist) {
+			return nil, &AddError{Code: 1, Message: "broken managed symlink cannot be added", Hint: "Run teto clean"}
+		}
+		insideSource, insideErr := pathutil.IsInsideDir(filesDir, targetAbs)
+		if insideErr == nil && insideSource {
+			return nil, &AddError{Code: 1, Message: "symlink points to a different managed file", Hint: "inspect the symlink with teto plan"}
+		}
+		return nil, &AddError{Code: 1, Message: "external symlink cannot be added", Hint: "replace it with a regular file first"}
+	}
+
+	if _, err := os.Lstat(dstAbs); err == nil {
+		return nil, &AddError{Code: 3, Message: "destination already exists in source repository", Hint: "inspect conflicts with teto plan"}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, &AddError{Code: 1, Message: "cannot inspect destination", Hint: "check source directory permissions", Cause: err}
+	}
+	if opts.DryRun {
+		return &AddResult{Status: AddStatusDryRun, Source: dstAbs, Target: targetAbs}, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot create source parent directory", Hint: "check source directory permissions", Cause: err}
+	}
+	if err := MoveFile(targetAbs, dstAbs); err != nil {
+		return nil, &AddError{Code: 1, Message: "failed to move file into source repository", Hint: "check source and target permissions", Cause: err}
+	}
+	if err := symlinkFunc(dstAbs, targetAbs); err != nil {
+		if rollbackErr := MoveFile(dstAbs, targetAbs); rollbackErr != nil {
+			return nil, &AddError{Code: 1, Message: "failed to create symlink; rollback also failed", Hint: "restore the file manually and check target permissions", Cause: fmt.Errorf("%v; rollback: %w", err, rollbackErr)}
+		}
+		return nil, &AddError{Code: 1, Message: "failed to create symlink; original file restored", Hint: "check target permissions and rerun teto add", Cause: err}
+	}
+	if got, err := os.Readlink(targetAbs); err != nil || filepath.Clean(got) != filepath.Clean(dstAbs) {
+		return nil, &AddError{Code: 1, Message: "symlink verification failed", Hint: "check the target path and rerun teto add"}
+	}
+	return &AddResult{Status: AddStatusAdded, Source: dstAbs, Target: targetAbs}, nil
+}
+
+func ignoreMatches(rel, pattern string) (bool, error) {
+	rel = filepath.ToSlash(rel)
+	pattern = filepath.ToSlash(pattern)
+	if strings.Contains(pattern, "/") {
+		return filepath.Match(pattern, rel)
+	}
+	for _, component := range strings.Split(rel, "/") {
+		matched, err := filepath.Match(pattern, component)
+		if err != nil {
+			return false, err
+		}
+		if matched {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func BackupTarget(target, targetDir, backupDir, timestamp, sourceDir string) (string, error) {

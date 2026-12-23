@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -174,7 +175,45 @@ func newAddCmd(opts *Options) *cobra.Command {
 		Short: "Move a file into the repo and symlink it back",
 		Args:  exactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return stubRun(cmd, opts, "add")
+			if opts.LoadedConfig == nil {
+				return exiterr.Runtime("configuration was not loaded", "rerun teto add", nil)
+			}
+			result, err := fsops.AddFile(opts.LoadedConfig, args[0], fsops.AddOptions{DryRun: opts.DryRun})
+			if err != nil {
+				var addErr *fsops.AddError
+				if errors.As(err, &addErr) {
+					return exiterr.Wrap(addErr.Code, addErr.Message, addErr.Hint, addErr.Cause)
+				}
+				return exiterr.Runtime("failed to add file", "check source and target permissions", err)
+			}
+			action := ui.AddAction{Action: string(result.Status), Source: result.Source, Target: result.Target}
+			if result.Status == fsops.AddStatusLinked {
+				action.Action = "linked"
+			}
+			format := ui.PlanHuman
+			switch {
+			case opts.JSON:
+				format = ui.PlanJSON
+			case opts.Plain:
+				format = ui.PlanPlain
+			}
+			noColor := opts.NoColor || opts.LoadedConfig.NoColor
+			uiResult := &ui.AddResult{
+				Summary: map[string]int{"added": 0, "linked": 0, "add": 0},
+				Actions: []ui.AddAction{action},
+			}
+			switch result.Status {
+			case fsops.AddStatusAdded:
+				uiResult.Summary["added"] = 1
+			case fsops.AddStatusLinked:
+				uiResult.Summary["linked"] = 1
+			case fsops.AddStatusDryRun:
+				uiResult.Summary["add"] = 1
+			}
+			if err := ui.RenderAdd(cmd.OutOrStdout(), uiResult, format, os.Getenv("HOME"), opts.LoadedConfig.TargetDir, noColor); err != nil {
+				return exiterr.Runtime("failed to render add output", "check stdout and try again", err)
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&opts.SourceDir, "source", "", "Override dotfiles source repository directory")

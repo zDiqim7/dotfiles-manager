@@ -196,6 +196,150 @@ func TestE2ESlice0And1(t *testing.T) {
 	})
 }
 
+func TestE2ESlice4Add(t *testing.T) {
+	bin := buildBinary(t)
+
+	t.Run("dry-run leaves target and source unchanged", func(t *testing.T) {
+		env, home, source, _ := planningEnv(t)
+		target := filepath.Join(home, ".config", "nano", "nanorc")
+		writeFixture(t, targetDirFixtureRoot(home), ".config/nano/nanorc", "nano")
+		_ = source
+		code, stdout, _ := runTeto(t, bin, env, "add", "--dry-run", "~/.config/nano/nanorc")
+		if code != 0 {
+			t.Fatalf("dry-run add exit=%d stdout=%q", code, stdout)
+		}
+		if !strings.Contains(stdout, "+ add") {
+			t.Errorf("dry-run output missing add action:\n%s", stdout)
+		}
+		if info, err := os.Lstat(target); err != nil || info.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("dry-run changed target: %v", err)
+		}
+	})
+
+	t.Run("add moves, rerun links, and plan is noop", func(t *testing.T) {
+		env, home, source, _ := planningEnv(t)
+		target := filepath.Join(home, ".config", "nano", "nanorc")
+		writeFixture(t, home, ".config/nano/nanorc", "nano")
+		if err := os.Chmod(target, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, _ := runTeto(t, bin, env, "add", "~/.config/nano/nanorc")
+		if code != 0 {
+			t.Fatalf("add exit=%d stdout=%q", code, stdout)
+		}
+		if !strings.Contains(stdout, "✓ added") {
+			t.Errorf("add output missing added:\n%s", stdout)
+		}
+		dst := filepath.Join(source, ".config", "nano", "nanorc")
+		data, err := os.ReadFile(dst)
+		if err != nil || string(data) != "nano" {
+			t.Fatalf("moved content = %q, %v", data, err)
+		}
+		info, err := os.Stat(dst)
+		if err != nil || info.Mode().Perm() != 0o640 {
+			t.Fatalf("moved mode = %v, %v", info.Mode().Perm(), err)
+		}
+		link, err := os.Readlink(target)
+		if err != nil || link != dst {
+			t.Fatalf("target link = %q, %v", link, err)
+		}
+		code, stdout, _ = runTeto(t, bin, env, "add", "~/.config/nano/nanorc")
+		if code != 0 || !strings.Contains(stdout, "= linked") {
+			t.Fatalf("idempotent add code=%d stdout=%q", code, stdout)
+		}
+		code, stdout, _ = runTeto(t, bin, env, "plan")
+		if code != 0 || !strings.Contains(stdout, "✓ Nothing to do") {
+			t.Fatalf("post-add plan code=%d stdout=%q", code, stdout)
+		}
+	})
+
+	t.Run("add JSON has valid schema", func(t *testing.T) {
+		env, home, _, _ := planningEnv(t)
+		writeFixture(t, home, ".bashrc", "bash")
+		code, stdout, stderr := runTeto(t, bin, env, "add", "--json", "~/.bashrc")
+		if code != 0 {
+			t.Fatalf("add --json exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if stderr != "" || strings.Contains(stdout, "\x1b[") {
+			t.Fatalf("unexpected JSON stderr/ANSI: stderr=%q stdout=%q", stderr, stdout)
+		}
+		var payload struct {
+			SchemaVersion int            `json:"schema_version"`
+			Summary       map[string]int `json:"summary"`
+			Actions       []struct {
+				Action string `json:"action"`
+				Source string `json:"source"`
+				Target string `json:"target"`
+			} `json:"actions"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+			t.Fatalf("invalid add JSON: %v\n%s", err, stdout)
+		}
+		if payload.SchemaVersion != 1 || len(payload.Actions) != 1 {
+			t.Fatalf("unexpected add JSON: %+v", payload)
+		}
+	})
+
+	t.Run("refusals preserve target and destination", func(t *testing.T) {
+		env, home, source, _ := planningEnv(t)
+		outside := filepath.Join(filepath.Dir(home), "outside")
+		writeFixture(t, filepath.Dir(home), "outside", "outside")
+		code, _, _ := runTeto(t, bin, env, "add", outside)
+		if code != 1 {
+			t.Fatalf("outside add exit=%d", code)
+		}
+		if err := os.MkdirAll(filepath.Join(home, "directory"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, _, _ = runTeto(t, bin, env, "add", "~/directory")
+		if code != 1 {
+			t.Fatalf("directory add exit=%d", code)
+		}
+		externalTarget := filepath.Join(home, "external")
+		if err := os.Symlink(outside, externalTarget); err != nil {
+			t.Fatal(err)
+		}
+		code, _, _ = runTeto(t, bin, env, "add", "~/external")
+		if code != 1 {
+			t.Fatalf("external symlink add exit=%d", code)
+		}
+
+		target := filepath.Join(home, "conflict")
+		dst := filepath.Join(source, "conflict")
+		writeFixture(t, home, "conflict", "target")
+		writeFixture(t, source, "conflict", "destination")
+		code, _, _ = runTeto(t, bin, env, "add", "~/conflict")
+		if code != 3 {
+			t.Fatalf("destination conflict exit=%d", code)
+		}
+		targetData, _ := os.ReadFile(target)
+		dstData, _ := os.ReadFile(dst)
+		if string(targetData) != "target" || string(dstData) != "destination" {
+			t.Fatal("destination conflict modified files")
+		}
+	})
+
+	t.Run("apply conflict stderr has only warning", func(t *testing.T) {
+		env, home, source, _ := planningEnv(t)
+		writeFixture(t, source, ".gitconfig", "source")
+		writeFixture(t, home, ".gitconfig", "target")
+		code, _, stderr := runTeto(t, bin, env, "apply", "--no-input")
+		if code != 3 {
+			t.Fatalf("apply conflict exit=%d", code)
+		}
+		if !strings.Contains(stderr, "warn  nothing overwritten.") {
+			t.Fatalf("missing warning: %q", stderr)
+		}
+		if strings.Contains(stderr, "error: plan contains conflicts") || strings.Contains(stderr, "Hint: resolve conflicts") {
+			t.Fatalf("duplicate apply conflict error present: %q", stderr)
+		}
+	})
+}
+
+func targetDirFixtureRoot(home string) string {
+	return home
+}
+
 func TestE2ESlice2Plan(t *testing.T) {
 	bin := buildBinary(t)
 

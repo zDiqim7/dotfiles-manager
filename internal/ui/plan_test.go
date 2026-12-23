@@ -240,3 +240,50 @@ func TestRenderApplyDryRunUsesPreviewWording(t *testing.T) {
 	}
 }
 
+func TestRenderAddHumanPlainJSONAndNoop(t *testing.T) {
+	home := "/home/alex"
+	result := &AddResult{
+		Summary: map[string]int{"added": 1, "linked": 1, "add": 1},
+		Actions: []AddAction{
+			{Action: "added", Source: "/home/alex/.local/share/teto/files/.config/nano/nanorc", Target: "/home/alex/.config/nano/nanorc"},
+			{Action: "linked", Source: "/home/alex/.local/share/teto/files/.bashrc", Target: "/home/alex/.bashrc"},
+			{Action: "add", Source: "/home/alex/.local/share/teto/files/.gitconfig", Target: "/home/alex/.gitconfig"},
+		},
+	}
+	var human bytes.Buffer
+	if err := RenderAdd(&human, result, PlanHuman, home, home, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"✓ added", "= linked", "+ add"} {
+		if !strings.Contains(human.String(), text) {
+			t.Errorf("add human missing %q:\n%s", text, human.String())
+		}
+	}
+	if strings.Contains(human.String(), "\x1b[") {
+		t.Fatal("NO_COLOR add human contains ANSI")
+	}
+	var plain bytes.Buffer
+	if err := RenderAdd(&plain, result, PlanPlain, home, home, true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plain.String(), "ADDED\t~/.config/nano/nanorc") ||
+		!strings.Contains(plain.String(), "LINKED\t~/.bashrc") ||
+		!strings.Contains(plain.String(), "ADD\t~/.gitconfig") {
+		t.Fatalf("unexpected add plain:\n%s", plain.String())
+	}
+	var machine bytes.Buffer
+	if err := RenderAdd(&machine, result, PlanJSON, home, home, true); err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		SchemaVersion int            `json:"schema_version"`
+		Summary       map[string]int `json:"summary"`
+		Actions       []AddAction    `json:"actions"`
+	}
+	if err := json.Unmarshal(machine.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.SchemaVersion != 1 || len(payload.Actions) != 3 {
+		t.Fatalf("unexpected add JSON: %+v", payload)
+	}
+}

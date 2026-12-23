@@ -78,6 +78,19 @@ type ApplyResult struct {
 	DryRun  bool
 }
 
+type AddAction struct {
+	Action string `json:"action"`
+	State  string `json:"state"`
+	Source string `json:"source"`
+	Target string `json:"target"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type AddResult struct {
+	Summary map[string]int `json:"summary"`
+	Actions []AddAction    `json:"actions"`
+}
+
 var ansiCSI = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
 
 func DetectTTY(stdin, stdout, stderr *os.File) TTYState {
@@ -260,6 +273,77 @@ func renderJSON(w io.Writer, plan *core.Plan, home string) error {
 	encoder.SetEscapeHTML(false)
 	encoder.SetIndent("", "  ")
 	return encoder.Encode(payload)
+}
+
+func RenderAdd(w io.Writer, result *AddResult, format PlanFormat, home string, targetDir string, noColor bool) error {
+	if result == nil {
+		return fmt.Errorf("add result is required")
+	}
+	switch format {
+	case PlanPlain:
+		for _, action := range result.Actions {
+			verb := strings.ToUpper(action.Action)
+			if _, err := fmt.Fprintf(w, "%s\t%s\n", verb, abbreviate(action.Target, home)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case PlanJSON:
+		actions := append([]AddAction(nil), result.Actions...)
+		for i := range actions {
+			actions[i].Source = abbreviate(actions[i].Source, home)
+			actions[i].Target = abbreviate(actions[i].Target, home)
+		}
+		payload := struct {
+			SchemaVersion int            `json:"schema_version"`
+			Summary       map[string]int `json:"summary"`
+			Actions       []AddAction    `json:"actions"`
+		}{1, result.Summary, actions}
+		encoder := json.NewEncoder(w)
+		encoder.SetEscapeHTML(false)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(payload)
+	case PlanHuman:
+		for _, action := range result.Actions {
+			symbol, verb, color, detail := "?", action.Action, Text, ""
+			switch action.Action {
+			case "added":
+				symbol, verb, color = "✓", "added", Green
+				detail = "-> " + relativeSource(action.Source, targetDir)
+			case "linked":
+				symbol, verb, color = "=", "linked", Blue
+				detail = "already linked"
+			case "add":
+				symbol, verb, color = "+", "add", Green
+				detail = "-> " + relativeSource(action.Source, targetDir)
+			}
+			prefix := Style(w, symbol, color, ColorOptions{NoColor: noColor}) + " " +
+				Style(w, verb, color, ColorOptions{NoColor: noColor}) +
+				strings.Repeat(" ", max(0, 9-len(verb))) + "  "
+			targetLabel := targetRelative(action.Target, targetDir)
+			if detail == "" {
+				if _, err := fmt.Fprintf(w, "%s%s\n", prefix, targetLabel); err != nil {
+					return err
+				}
+			} else {
+				if _, err := fmt.Fprintf(w, "%s%-24s    %s\n", prefix, targetLabel, detail); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown add format %d", format)
+	}
+}
+
+func relativeSource(source, targetDir string) string {
+	slash := filepath.ToSlash(source)
+	index := strings.LastIndex(slash, "/files/")
+	if index >= 0 {
+		return "files/" + strings.TrimPrefix(slash[index+len("/files/"):], "/")
+	}
+	return source
 }
 
 func RenderApply(w io.Writer, result *ApplyResult, format PlanFormat, home string, targetDir string, noColor bool) error {
