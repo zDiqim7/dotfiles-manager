@@ -17,6 +17,7 @@ type Config struct {
 	SourceDir   string
 	TargetDir   string
 	BackupDir   string
+	Ignore      []string
 	ConfigFile  string
 	NoColor     bool
 	LoadedFiles []string
@@ -40,10 +41,11 @@ type Options struct {
 }
 
 type fileConfig struct {
-	SourceDir string `toml:"source_dir"`
-	TargetDir string `toml:"target_dir"`
-	BackupDir string `toml:"backup_dir"`
-	NoColor   *bool  `toml:"no_color"`
+	SourceDir string   `toml:"source_dir"`
+	TargetDir string   `toml:"target_dir"`
+	BackupDir string   `toml:"backup_dir"`
+	Ignore    []string `toml:"ignore"`
+	NoColor   *bool    `toml:"no_color"`
 }
 
 // DefaultOptions uses the current process environment and working directory.
@@ -86,6 +88,7 @@ func Load(opts Options) (*Config, error) {
 		SourceDir: filepath.Join(xdgData, "teto"),
 		TargetDir: home,
 		BackupDir: filepath.Join(xdgState, "teto", "backups"),
+		Ignore:    []string{".git", ".DS_Store", "*.bak"},
 	}
 
 	// Determine explicit config path from env (layer 2) or flag (layer 1)
@@ -194,6 +197,9 @@ func applyTOMLFile(cfg *Config, path string, home string, required bool) error {
 	}
 	if fc.BackupDir != "" {
 		cfg.BackupDir = expandHome(fc.BackupDir, home)
+	}
+	if fc.Ignore != nil {
+		cfg.Ignore = append([]string(nil), fc.Ignore...)
 	}
 	if fc.NoColor != nil {
 		cfg.NoColor = *fc.NoColor

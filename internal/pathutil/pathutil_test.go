@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestIsInsideDir(t *testing.T) {
@@ -95,5 +96,35 @@ func TestIsInsideDir(t *testing.T) {
 				t.Fatalf("IsInsideDir(%q, %q) = %v, want %v", base, tc.candidate, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestIsInsideDirSymlinkLoopFailsSafely(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, "managed")
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(root, "loop-a")
+	second := filepath.Join(root, "loop-b")
+	if err := os.Symlink(second, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(first, second); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := IsInsideDir(base, first)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected a symlink-loop error")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("IsInsideDir hung while resolving a symlink loop")
 	}
 }

@@ -2,6 +2,7 @@ package test
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,9 +24,17 @@ func buildBinary(t *testing.T) string {
 func isolatedEnv(t *testing.T) []string {
 	t.Helper()
 	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	source := filepath.Join(root, "xdg-data", "teto", "files")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	return []string{
 		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + filepath.Join(root, "home"),
+		"HOME=" + home,
 		"XDG_CONFIG_HOME=" + filepath.Join(root, "xdg-config"),
 		"XDG_DATA_HOME=" + filepath.Join(root, "xdg-data"),
 		"XDG_STATE_HOME=" + filepath.Join(root, "xdg-state"),
@@ -70,6 +79,15 @@ func TestE2ESlice0And1(t *testing.T) {
 		if exIdx >= commandsIdx || commandsIdx >= flagsIdx {
 			t.Fatalf("expected Examples before Commands before Flags:\n%s", stdout)
 		}
+		if !strings.Contains(stdout, "Usage:\n  teto <command> [flags]\n\nExamples:") {
+			t.Fatalf("expected blank line between Usage and Examples:\n%s", stdout)
+		}
+		if !strings.Contains(stdout, "\n  -f, --force") || !strings.Contains(stdout, "\n      --json") {
+			t.Fatalf("expected long-only flags aligned under long flag column:\n%s", stdout)
+		}
+		if !strings.Contains(stdout, "A small, predictable dotfiles manager.") {
+			t.Fatalf("unexpected help tagline:\n%s", stdout)
+		}
 		for _, flag := range []string{
 			"-f, --force", "-n, --dry-run", "-y, --yes", "-q, --quiet", "-v, --verbose",
 			"-d, --debug", "--json", "--plain", "--no-input", "--version", "-h, --help",
@@ -100,8 +118,8 @@ func TestE2ESlice0And1(t *testing.T) {
 		if strings.Contains(stdout, "teto v0.2.0") {
 			t.Fatalf("-v should mean verbose, not version; stdout=%q", stdout)
 		}
-		if !strings.Contains(stderr, "teto plan (stub)") {
-			t.Fatalf("expected verbose stub message on stderr, got %q", stderr)
+		if strings.Contains(stdout, "teto v0.2.0") {
+			t.Fatalf("-v should not print the version, stdout=%q", stdout)
 		}
 	})
 
@@ -142,6 +160,20 @@ func TestE2ESlice0And1(t *testing.T) {
 			if code != 2 {
 				t.Fatalf("%s with 0 args: expected exit 2, got %d", sub, code)
 			}
+		}
+		var home string
+		for _, item := range env {
+			if strings.HasPrefix(item, "HOME=") {
+				home = strings.TrimPrefix(item, "HOME=")
+			}
+		}
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, ".bashrc"), []byte("bash"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, sub := range []string{"add", "restore"} {
 			code, _, stderr := runTeto(t, bin, env, sub, "~/.bashrc")
 			if code != 0 {
 				t.Fatalf("%s with 1 arg: expected exit 0, got %d (stderr=%q)", sub, code, stderr)
@@ -163,3 +195,286 @@ func TestE2ESlice0And1(t *testing.T) {
 		}
 	})
 }
+
+func TestE2ESlice2Plan(t *testing.T) {
+	bin := buildBinary(t)
+
+	t.Run("renders all states read-only and excludes external broken links", func(t *testing.T) {
+		env, home, source, backup := planningEnv(t)
+		writeFixture(t, source, ".config/nano/nanorc", "new config")
+		writeFixture(t, source, ".bashrc", "bash config")
+		writeFixture(t, source, ".gitconfig", "git config")
+		writeFixture(t, source, ".git/ignored", "ignored")
+		writeFixture(t, source, ".cache/file.bak", "ignored backup")
+		writeFixture(t, source, "nested/.DS_Store", "ignored metadata")
+
+		if err := os.MkdirAll(filepath.Join(home, ".config", "nano"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(source, ".bashrc"), filepath.Join(home, ".bashrc")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("existing"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(source, "deleted"), filepath.Join(home, ".oldrc")); err != nil {
+			t.Fatal(err)
+		}
+		sibling := filepath.Join(filepath.Dir(home), "teto-old")
+		if err := os.MkdirAll(sibling, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(sibling, "deleted"), filepath.Join(home, ".external-broken")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(backup, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(source, "deleted-backup"), filepath.Join(backup, "stale")); err != nil {
+			t.Fatal(err)
+		}
+
+		before := snapshotTree(t, filepath.Dir(home))
+		code, stdout, stderr := runTeto(t, bin, env, "plan")
+		after := snapshotTree(t, filepath.Dir(home))
+		if code != 3 {
+			t.Fatalf("plan exit = %d, want 3; stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if stderr != "" {
+			t.Fatalf("plan conflict repeated errors on stderr: %q", stderr)
+		}
+		for _, line := range []string{
+			"+ create    .config/nano/nanorc",
+			"= linked    .bashrc",
+			"! conflict  .gitconfig",
+			"- clean     .oldrc",
+			"Plan  1 create · 1 linked · 1 conflict · 1 clean",
+		} {
+			if !strings.Contains(stdout, line) {
+				t.Errorf("plan output missing %q:\n%s", line, stdout)
+			}
+		}
+		if strings.Contains(stdout, ".external-broken") || strings.Contains(stdout, "backup/stale") {
+			t.Errorf("external or backup symlink leaked into plan:\n%s", stdout)
+		}
+		if !equalSnapshot(before, after) {
+			t.Fatal("teto plan modified files or filesystem metadata")
+		}
+	})
+
+	t.Run("clean state exits zero", func(t *testing.T) {
+		env, home, source, _ := planningEnv(t)
+		writeFixture(t, source, ".bashrc", "bash config")
+		if err := os.Symlink(filepath.Join(source, ".bashrc"), filepath.Join(home, ".bashrc")); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, stderr := runTeto(t, bin, env, "plan")
+		if code != 0 || !strings.Contains(stdout, "✓ Nothing to do. Everything is up to date.") {
+			t.Fatalf("clean plan code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
+
+	t.Run("NO_COLOR preserves action symbols", func(t *testing.T) {
+		env, home, source, _ := planningEnv(t)
+		writeFixture(t, source, "create", "new")
+		writeFixture(t, source, "conflict", "source")
+		if err := os.WriteFile(filepath.Join(home, "conflict"), []byte("target"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(source, "missing"), filepath.Join(home, "clean")); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, _ := runTeto(t, bin, withEnv(env, "NO_COLOR", "1"), "plan")
+		if code != 3 {
+			t.Fatalf("plan exit = %d, want 3", code)
+		}
+		if strings.Contains(stdout, "\x1b[") {
+			t.Fatalf("NO_COLOR plan contains ANSI: %q", stdout)
+		}
+		for _, symbol := range []string{"+ create", "! conflict", "- clean"} {
+			if !strings.Contains(stdout, symbol) {
+				t.Errorf("plan output missing %q:\n%s", symbol, stdout)
+			}
+		}
+	})
+
+	t.Run("plain output is TSV with home paths", func(t *testing.T) {
+		env, home, source, _ := planningEnv(t)
+		writeFixture(t, source, ".config/nano/nanorc", "new")
+		writeFixture(t, source, ".bashrc", "linked")
+		writeFixture(t, source, ".gitconfig", "conflict")
+		if err := os.Symlink(filepath.Join(source, ".bashrc"), filepath.Join(home, ".bashrc")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("existing"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(source, "deleted"), filepath.Join(home, ".oldrc")); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, _ := runTeto(t, bin, env, "plan", "--plain")
+		if code != 3 {
+			t.Fatalf("plan --plain exit = %d, want 3; stdout=%q", code, stdout)
+		}
+		for _, line := range []string{
+			"CREATE\t~/.config/nano/nanorc",
+			"LINKED\t~/.bashrc",
+			"CONFLICT\t~/.gitconfig",
+			"CLEAN\t~/.oldrc",
+		} {
+			if !strings.Contains(stdout, line+"\n") {
+				t.Errorf("plain output missing %q:\n%s", line, stdout)
+			}
+		}
+		if strings.Contains(stdout, "\x1b[") {
+			t.Fatal("plain output contains ANSI")
+		}
+	})
+
+	t.Run("JSON is valid and keeps diagnostics off stderr", func(t *testing.T) {
+		env, home, source, _ := planningEnv(t)
+		writeFixture(t, source, ".gitconfig", "source")
+		if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("target"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, stderr := runTeto(t, bin, env, "plan", "--json")
+		if code != 3 {
+			t.Fatalf("plan --json exit = %d, want 3", code)
+		}
+		if stderr != "" {
+			t.Fatalf("plan --json wrote to stderr: %q", stderr)
+		}
+		if strings.Contains(stdout, "\x1b[") {
+			t.Fatal("JSON output contains ANSI")
+		}
+		var payload struct {
+			SchemaVersion int `json:"schema_version"`
+			Summary       struct {
+				Create   int `json:"create"`
+				Linked   int `json:"linked"`
+				Conflict int `json:"conflict"`
+				Clean    int `json:"clean"`
+			} `json:"summary"`
+			Actions []struct {
+				Action string `json:"action"`
+				State  string `json:"state"`
+				Source string `json:"source"`
+				Target string `json:"target"`
+				Reason string `json:"reason"`
+			} `json:"actions"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+			t.Fatalf("invalid JSON: %v\n%s", err, stdout)
+		}
+		if payload.SchemaVersion != 1 || payload.Summary.Conflict != 1 || len(payload.Actions) != 1 {
+			t.Fatalf("unexpected JSON payload: %+v", payload)
+		}
+		action := payload.Actions[0]
+		if !strings.HasSuffix(action.Source, "/xdg-data/teto/files/.gitconfig") ||
+			action.Target != "~/.gitconfig" ||
+			action.Reason != "regular file exists; use --force" {
+			t.Errorf("unexpected JSON action: %+v", action)
+		}
+	})
+
+	t.Run("missing source gives friendly runtime error", func(t *testing.T) {
+		env, _, _, _ := planningEnv(t)
+		env = withEnv(env, "TETO_SOURCE_DIR", filepath.Join(t.TempDir(), "missing-source"))
+		code, _, stderr := runTeto(t, bin, env, "plan")
+		if code != 1 || !strings.Contains(stderr, "Run teto init") {
+			t.Fatalf("missing source code=%d stderr=%q", code, stderr)
+		}
+	})
+}
+
+func planningEnv(t *testing.T) ([]string, string, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	source := filepath.Join(root, "xdg-data", "teto", "files")
+	backup := filepath.Join(root, "xdg-state", "teto", "backups")
+	for _, dir := range []string{home, source, backup, filepath.Join(root, "xdg-config")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + home,
+		"XDG_CONFIG_HOME=" + filepath.Join(root, "xdg-config"),
+		"XDG_DATA_HOME=" + filepath.Join(root, "xdg-data"),
+		"XDG_STATE_HOME=" + filepath.Join(root, "xdg-state"),
+	}
+	return env, home, source, backup
+}
+
+func writeFixture(t *testing.T, root, rel, content string) {
+	t.Helper()
+	path := filepath.Join(root, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func withEnv(env []string, key, value string) []string {
+	out := make([]string, 0, len(env)+1)
+	prefix := key + "="
+	for _, item := range env {
+		if !strings.HasPrefix(item, prefix) {
+			out = append(out, item)
+		}
+	}
+	return append(out, prefix+value)
+}
+
+func snapshotTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	snapshot := make(map[string]string)
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		key := path
+		value := info.Mode().String() + ":" + info.ModTime().String()
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			value += ":" + target
+		case info.Mode().IsRegular():
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			value += ":" + string(data)
+		}
+		snapshot[key] = value
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+func equalSnapshot(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for path, value := range a {
+		if b[path] != value {
+			return false
+		}
+	}
+	return true
+}
+

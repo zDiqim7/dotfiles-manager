@@ -53,6 +53,9 @@ func TestLoadPrecedence5Layers(t *testing.T) {
 	if cfg.TargetDir != home {
 		t.Fatalf("expected default target %s, got %s", home, cfg.TargetDir)
 	}
+	if strings.Join(cfg.Ignore, ",") != ".git,.DS_Store,*.bak" {
+		t.Fatalf("unexpected default ignore patterns: %v", cfg.Ignore)
+	}
 
 	// Layer 4: User config ($XDG_CONFIG_HOME/teto/config.toml)
 	userCfgPath := filepath.Join(xdgConfig, "teto", "config.toml")
@@ -60,6 +63,7 @@ func TestLoadPrecedence5Layers(t *testing.T) {
 source_dir = "~/from-user-cfg"
 target_dir = "/user-target"
 backup_dir = "/user-backup"
+ignore = [".git", "*.tmp"]
 `)
 	cfg, err = Load(Options{WorkDir: workDir, Getenv: makeEnv(nil)})
 	if err != nil {
@@ -73,6 +77,9 @@ backup_dir = "/user-backup"
 	}
 	if cfg.BackupDir != "/user-backup" {
 		t.Fatalf("expected user cfg backup, got %s", cfg.BackupDir)
+	}
+	if strings.Join(cfg.Ignore, ",") != ".git,*.tmp" {
+		t.Fatalf("expected configured ignore patterns, got %v", cfg.Ignore)
 	}
 
 	// Layer 3: Project config (./.teto.toml) overrides user config

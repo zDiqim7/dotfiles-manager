@@ -3,11 +3,13 @@ package cli
 import (
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"teto/internal/config"
+	"teto/internal/core"
 	"teto/internal/exiterr"
 	"teto/internal/ui"
 )
@@ -16,19 +18,20 @@ const Version = "0.2.0"
 
 // Options holds global persistent flags for a single CLI invocation.
 type Options struct {
-	Verbose   bool
-	Quiet     bool
-	Debug     bool
-	DryRun    bool
-	Yes       bool
-	NoInput   bool
-	JSON      bool
-	Plain     bool
-	NoColor   bool
-	Config    string
-	ShowVer   bool
-	SourceDir string
-	BackupDir string
+	Verbose      bool
+	Quiet        bool
+	Debug        bool
+	DryRun       bool
+	Yes          bool
+	NoInput      bool
+	JSON         bool
+	Plain        bool
+	NoColor      bool
+	Config       string
+	ShowVer      bool
+	SourceDir    string
+	BackupDir    string
+	LoadedConfig *config.Config
 }
 
 // NewRootCmd creates a fresh Cobra root command tree for safe, isolated tests.
@@ -38,7 +41,7 @@ func NewRootCmd() *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:                        "teto",
 		Short:                      "Minimal Go CLI dotfiles manager",
-		Long:                       "teto — minimal dotfiles manager following clig.dev and XDG conventions.",
+		Long:                       "A small, predictable dotfiles manager.",
 		SilenceUsage:               true,
 		SilenceErrors:              true,
 		SuggestionsMinimumDistance: 2,
@@ -112,6 +115,7 @@ func NewRootCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		opts.LoadedConfig = cfg
 		for _, w := range cfg.Warnings {
 			fmt.Fprintln(cmd.ErrOrStderr(), w)
 		}
@@ -171,7 +175,33 @@ func newPlanCmd(opts *Options) *cobra.Command {
 		Short: "Read-only preview of pending symlink actions",
 		Args:  exactArgs(0),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return stubRun(cmd, opts, "plan")
+			if opts.LoadedConfig == nil {
+				return exiterr.Runtime("configuration was not loaded", "rerun teto plan", nil)
+			}
+			plan, err := core.BuildPlan(opts.LoadedConfig)
+			if err != nil {
+				if strings.Contains(err.Error(), "source directory") ||
+					strings.Contains(err.Error(), "source files directory") ||
+					strings.Contains(err.Error(), "source path") {
+					return exiterr.Runtime("cannot read the dotfiles source directory", "Run teto init", err)
+				}
+				return exiterr.Runtime("failed to build plan", "check source and target directory permissions", err)
+			}
+			format := ui.PlanHuman
+			switch {
+			case opts.JSON:
+				format = ui.PlanJSON
+			case opts.Plain:
+				format = ui.PlanPlain
+			}
+			noColor := opts.NoColor || opts.LoadedConfig.NoColor
+			if err := ui.RenderPlan(cmd.OutOrStdout(), plan, format, os.Getenv("HOME"), noColor); err != nil {
+				return exiterr.Runtime("failed to render plan", "check stdout and try again", err)
+			}
+			if plan.Summary.Conflict > 0 {
+				return exiterr.Conflict("plan contains conflicts", "resolve conflicts before running teto apply", nil)
+			}
+			return nil
 		},
 	}
 }
@@ -247,7 +277,7 @@ func writeRootHelp(cmd *cobra.Command, opts *Options) error {
 	if _, err := fmt.Fprintln(out, cmd.Long); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprint(out, "\nUsage:\n  teto <command> [flags]\n"); err != nil {
+	if _, err := fmt.Fprint(out, "\nUsage:\n  teto <command> [flags]\n\n"); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprintln(out, "Examples:"); err != nil {
@@ -290,12 +320,12 @@ func writeRootHelp(cmd *cobra.Command, opts *Options) error {
 		{"-q, --quiet", "Print errors only"},
 		{"-v, --verbose", "Print extra detail to stderr"},
 		{"-d, --debug", "Show diagnostic details on stderr"},
-		{"--json", "Machine-readable output"},
-		{"--plain", "Stable, one action per line"},
-		{"--no-input", "Never prompt"},
-		{"--no-color", "Disable ANSI color"},
-		{"--config <file>", "Override config file"},
-		{"--version", "Print version and exit"},
+		{"    --json", "Machine-readable output"},
+		{"    --plain", "Stable, one action per line"},
+		{"    --no-input", "Never prompt"},
+		{"    --no-color", "Disable ANSI color"},
+		{"    --config <file>", "Override config file"},
+		{"    --version", "Print version and exit"},
 		{"-h, --help", "Show help"},
 	}
 	for _, row := range flags {
@@ -318,6 +348,17 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 		code := exiterr.ExitCode(err)
 		debug, _ := cmd.PersistentFlags().GetBool("debug")
 		if _, ok := exiterr.As(err); ok {
+			isConflictCommand := code == exiterr.CodeConflict &&
+				len(args) > 0 && args[0] == "plan"
+			if isConflictCommand {
+				return code
+			}
+			if optsJSON, _ := cmd.Flags().GetBool("json"); optsJSON && code == exiterr.CodeConflict {
+				return code
+			}
+			if optsPlain, _ := cmd.Flags().GetBool("plain"); optsPlain && code == exiterr.CodeConflict {
+				return code
+			}
 			fmt.Fprint(stderr, exiterr.Format(err, debug))
 			return code
 		}
@@ -345,3 +386,4 @@ func isUsageError(err error) bool {
 		strings.Contains(msg, "accepts ") ||
 		strings.Contains(msg, "flag needs an argument")
 }
+
