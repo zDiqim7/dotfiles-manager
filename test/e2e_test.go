@@ -478,3 +478,184 @@ func equalSnapshot(a, b map[string]string) bool {
 	return true
 }
 
+func TestE2ESlice3InitAndApply(t *testing.T) {
+	bin := buildBinary(t)
+
+	t.Run("init creates files and config and rerun preserves config", func(t *testing.T) {
+		env, home, source, _ := planningEnv(t)
+		code, _, stderr := runTeto(t, bin, env, "init")
+		if code != 0 {
+			t.Fatalf("init exit=%d stderr=%q", code, stderr)
+		}
+		if info, err := os.Stat(source); err != nil || !info.IsDir() {
+			t.Fatalf("init did not create source files dir: %v", err)
+		}
+		var xdgConfig string
+		for _, item := range env {
+			if strings.HasPrefix(item, "XDG_CONFIG_HOME=") {
+				xdgConfig = strings.TrimPrefix(item, "XDG_CONFIG_HOME=")
+			}
+		}
+		configPath := filepath.Join(xdgConfig, "teto", "config.toml")
+		if err := os.WriteFile(configPath, []byte("ignore = [\"*.tmp\"]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr = runTeto(t, bin, env, "init")
+		if code != 0 {
+			t.Fatalf("init rerun exit=%d stderr=%q", code, stderr)
+		}
+		data, err := os.ReadFile(configPath)
+		if err != nil || string(data) != "ignore = [\"*.tmp\"]\n" {
+			t.Fatalf("init rerun altered config: %q %v", data, err)
+		}
+		_ = home
+	})
+
+	t.Run("dry-run changes nothing and creates no backup", func(t *testing.T) {
+		env, home, source, backup := planningEnv(t)
+		if err := os.RemoveAll(backup); err != nil {
+			t.Fatal(err)
+		}
+		writeFixture(t, source, ".gitconfig", "source")
+		before := snapshotTree(t, filepath.Dir(home))
+		code, stdout, stderr := runTeto(t, bin, env, "apply", "--dry-run")
+		after := snapshotTree(t, filepath.Dir(home))
+		if code != 0 {
+			t.Fatalf("dry-run without conflict exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "Dry run") ||
+			strings.Contains(stdout, "Applied") ||
+			strings.Contains(stdout, "✓ created") ||
+			strings.Contains(stdout, "- removed") ||
+			strings.Contains(stdout, "! skipped") {
+			t.Fatalf("dry-run apply used mutation wording:\n%s", stdout)
+		}
+		if !equalSnapshot(before, after) {
+			t.Fatal("apply --dry-run modified the filesystem")
+		}
+		if _, err := os.Stat(backup); !os.IsNotExist(err) {
+			t.Fatalf("dry-run created backup directory: %v", err)
+		}
+	})
+
+	t.Run("apply skips conflicts and removes managed broken link", func(t *testing.T) {
+		env, home, source, _ := planningEnv(t)
+		writeFixture(t, source, ".config/nano/nanorc", "nano")
+		writeFixture(t, source, ".gitconfig", "source git")
+		if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("VERBATIM"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(source, "deleted"), filepath.Join(home, ".oldrc")); err != nil {
+			t.Fatal(err)
+		}
+		sibling := filepath.Join(filepath.Dir(home), "teto-old")
+		if err := os.MkdirAll(sibling, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(sibling, "deleted"), filepath.Join(home, ".external-broken")); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, stderr := runTeto(t, bin, env, "apply", "--no-input")
+		if code != 3 {
+			t.Fatalf("apply exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		for _, text := range []string{"✓ created", "- removed", "! skipped"} {
+			if !strings.Contains(stdout, text) {
+				t.Errorf("apply stdout missing %q:\n%s", text, stdout)
+			}
+		}
+		if !strings.Contains(stderr, "warn  nothing overwritten") {
+			t.Fatalf("missing conflict warning: %q", stderr)
+		}
+		if data, err := os.ReadFile(filepath.Join(home, ".gitconfig")); err != nil || string(data) != "VERBATIM" {
+			t.Fatalf("regular conflict altered: %q %v", data, err)
+		}
+		if _, err := os.Lstat(filepath.Join(home, ".oldrc")); !os.IsNotExist(err) {
+			t.Fatalf("managed broken symlink was not removed: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(home, ".external-broken")); err != nil {
+			t.Fatalf("external teto-old symlink was touched: %v", err)
+		}
+	})
+
+	t.Run("rerun conflict still exits 3 and does not claim noop", func(t *testing.T) {
+		env, home, source, _ := planningEnv(t)
+		writeFixture(t, source, ".gitconfig", "source git")
+		if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, _ := runTeto(t, bin, env, "apply", "--no-input")
+		if code != 3 {
+			t.Fatalf("conflict rerun exit=%d stdout=%q", code, stdout)
+		}
+		if strings.Contains(stdout, "Nothing to do") {
+			t.Fatalf("conflict rerun falsely claimed noop:\n%s", stdout)
+		}
+	})
+
+	t.Run("force backs up regular file and replaces with symlink", func(t *testing.T) {
+		env, home, source, backup := planningEnv(t)
+		writeFixture(t, source, ".gitconfig", "source git")
+		if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("BACKUP ME"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, _ := runTeto(t, bin, env, "apply", "--force")
+		if code != 0 {
+			t.Fatalf("forced apply exit=%d stdout=%q", code, stdout)
+		}
+		info, err := os.Lstat(filepath.Join(home, ".gitconfig"))
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("forced apply did not create symlink: %v", err)
+		}
+		link, err := os.Readlink(filepath.Join(home, ".gitconfig"))
+		if err != nil || link != filepath.Join(source, ".gitconfig") {
+			t.Fatalf("unexpected forced symlink: %q %v", link, err)
+		}
+		found := false
+		err = filepath.WalkDir(backup, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.Name() == ".gitconfig" {
+				data, readErr := os.ReadFile(path)
+				if readErr == nil && string(data) == "BACKUP ME" {
+					found = true
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !found {
+			t.Fatal("forced apply did not create backup with identical content")
+		}
+	})
+
+	t.Run("clean rerun is noop", func(t *testing.T) {
+		env, home, source, _ := planningEnv(t)
+		writeFixture(t, source, ".bashrc", "bash")
+		if err := os.Symlink(filepath.Join(source, ".bashrc"), filepath.Join(home, ".bashrc")); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, _ := runTeto(t, bin, env, "apply")
+		if code != 0 || !strings.Contains(stdout, "✓ Nothing to do. Everything is up to date.") {
+			t.Fatalf("idempotent apply code=%d stdout=%q", code, stdout)
+		}
+	})
+
+	t.Run("force refuses directory conflict", func(t *testing.T) {
+		env, home, source, _ := planningEnv(t)
+		writeFixture(t, source, ".config", "cannot replace directory")
+		if err := os.MkdirAll(filepath.Join(home, ".config"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, stderr := runTeto(t, bin, env, "apply", "--force")
+		if code != 1 {
+			t.Fatalf("directory conflict exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if info, err := os.Stat(filepath.Join(home, ".config")); err != nil || !info.IsDir() {
+			t.Fatalf("directory was altered: %v", err)
+		}
+	})
+}

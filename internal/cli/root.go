@@ -1,16 +1,22 @@
 package cli
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"teto/internal/config"
 	"teto/internal/core"
 	"teto/internal/exiterr"
+	"teto/internal/fsops"
+	"teto/internal/pathutil"
 	"teto/internal/ui"
 )
 
@@ -149,7 +155,13 @@ func newInitCmd(opts *Options) *cobra.Command {
 		Short: "Create XDG config and dotfiles directory idempotently",
 		Args:  exactArgs(0),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return stubRun(cmd, opts, "init")
+			if opts.LoadedConfig == nil {
+				return exiterr.Runtime("configuration was not loaded", "rerun teto init", nil)
+			}
+			if err := fsops.EnsureInit(opts.LoadedConfig, fsops.InitOptions{DryRun: opts.DryRun}); err != nil {
+				return exiterr.Runtime("failed to initialize teto", "check directory permissions", err)
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&opts.SourceDir, "source", "", "Override dotfiles source repository directory")
@@ -213,8 +225,142 @@ func newApplyCmd(opts *Options) *cobra.Command {
 		Short: "Execute planned symlink changes idempotently",
 		Args:  exactArgs(0),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_ = force
-			return stubRun(cmd, opts, "apply")
+			if opts.LoadedConfig == nil {
+				return exiterr.Runtime("configuration was not loaded", "rerun teto apply", nil)
+			}
+			plan, err := core.BuildPlan(opts.LoadedConfig)
+			if err != nil {
+				if strings.Contains(err.Error(), "source directory") ||
+					strings.Contains(err.Error(), "source files directory") ||
+					strings.Contains(err.Error(), "source path") {
+					return exiterr.Runtime("cannot read the dotfiles source directory", "Run teto init", err)
+				}
+				return exiterr.Runtime("failed to build plan", "check source and target directory permissions", err)
+			}
+
+			result := &ui.ApplyResult{Actions: make([]ui.ApplyAction, 0)}
+			result.DryRun = opts.DryRun
+			skippedTargets := make([]string, 0)
+			timestamp := time.Now().Format("20060102-150405")
+
+			for _, action := range plan.Actions {
+				switch action.Action {
+				case core.ActionLinked:
+					// Idempotent apply: linked targets are not pending mutations.
+					continue
+				case core.ActionCreate:
+					if opts.DryRun {
+						result.Actions = append(result.Actions, ui.ApplyAction{
+							Action: "created", State: "absent", Source: action.Source, Target: action.Target,
+						})
+						result.Summary.Created++
+						continue
+					}
+					if err := fsops.ApplyCreate(action.Source, action.Target); err != nil {
+						return exiterr.Runtime("apply failed", "check target permissions and rerun", err)
+					}
+					result.Actions = append(result.Actions, ui.ApplyAction{
+						Action: "created", State: "absent", Source: action.Source, Target: action.Target,
+					})
+					result.Summary.Created++
+				case core.ActionClean:
+					if opts.DryRun {
+						result.Actions = append(result.Actions, ui.ApplyAction{
+							Action: "removed", State: string(action.State), Source: action.Source, Target: action.Target,
+						})
+						result.Summary.Removed++
+						continue
+					}
+					if err := fsops.RemoveBrokenManagedSymlink(plan.SourceDir, action.Target); err != nil {
+						return exiterr.Runtime("apply failed", "rerun plan and verify the target has not changed", err)
+					}
+					result.Actions = append(result.Actions, ui.ApplyAction{
+						Action: "removed", State: string(action.State), Source: action.Source, Target: action.Target,
+					})
+					result.Summary.Removed++
+				case core.ActionConflict:
+					if opts.DryRun {
+						if force {
+							result.Actions = append(result.Actions, ui.ApplyAction{
+								Action: "replaced", State: string(action.State), Source: action.Source, Target: action.Target,
+							})
+							result.Summary.Replaced++
+						} else {
+							result.Actions = append(result.Actions, ui.ApplyAction{
+								Action: "skipped", State: string(action.State), Source: action.Source, Target: action.Target, Reason: reasonShort(action.Reason),
+							})
+							result.Summary.Skipped++
+							skippedTargets = append(skippedTargets, action.Target)
+						}
+						continue
+					}
+					if !force {
+						approved := false
+						if !opts.NoInput && !opts.Yes && !opts.JSON && !opts.Plain {
+							if f, ok := cmd.InOrStdin().(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+								targetLabel := abbreviateTarget(action.Target, plan.TargetDir)
+								fmt.Fprintf(cmd.ErrOrStderr(), "Replace conflict %s? [y/N] ", targetLabel)
+								reader := bufio.NewReader(cmd.InOrStdin())
+								answer, _ := reader.ReadString('\n')
+								answer = strings.TrimSpace(strings.ToLower(answer))
+								approved = answer == "y" || answer == "yes"
+							}
+						}
+						if !approved {
+							result.Actions = append(result.Actions, ui.ApplyAction{
+								Action: "skipped", State: string(action.State), Source: action.Source, Target: action.Target, Reason: reasonShort(action.Reason),
+							})
+							result.Summary.Skipped++
+							skippedTargets = append(skippedTargets, action.Target)
+							continue
+						}
+					}
+					info, err := os.Lstat(action.Target)
+					if err != nil {
+						return exiterr.Runtime("apply failed", "rerun plan and verify the target has not changed", err)
+					}
+					if info.IsDir() {
+						return exiterr.Runtime("refused to overwrite directory", "move the directory manually, then rerun teto apply", nil)
+					}
+					if err := verifyConflictState(action, plan.SourceDir); err != nil {
+						return exiterr.Runtime("TOCTOU refusal", "rerun teto plan and verify the target state", err)
+					}
+					backup, err := fsops.BackupTarget(action.Target, plan.TargetDir, opts.LoadedConfig.BackupDir, timestamp, plan.SourceDir)
+					if err != nil {
+						return exiterr.Runtime("apply failed", "check target permissions and rerun", err)
+					}
+					if err := fsops.ReplaceWithSymlink(action.Source, action.Target); err != nil {
+						return exiterr.Runtime("apply failed", "check target permissions and rerun", err)
+					}
+					result.Actions = append(result.Actions, ui.ApplyAction{
+						Action: "replaced", State: string(action.State), Source: action.Source, Target: action.Target, Backup: backup,
+					})
+					result.Summary.Replaced++
+				}
+			}
+
+			format := ui.PlanHuman
+			switch {
+			case opts.JSON:
+				format = ui.PlanJSON
+			case opts.Plain:
+				format = ui.PlanPlain
+			}
+			noColor := opts.NoColor || opts.LoadedConfig.NoColor
+			if err := ui.RenderApply(cmd.OutOrStdout(), result, format, os.Getenv("HOME"), plan.TargetDir, noColor); err != nil {
+				return exiterr.Runtime("failed to render apply output", "check stdout and try again", err)
+			}
+			if len(skippedTargets) > 0 && !opts.JSON && !opts.Plain {
+				targets := make([]string, len(skippedTargets))
+				for i, target := range skippedTargets {
+					targets[i] = abbreviateTarget(target, plan.TargetDir)
+				}
+				fmt.Fprintf(cmd.ErrOrStderr(), "warn  nothing overwritten. Rerun with --force to replace %s\n", strings.Join(targets, ", "))
+			}
+			if len(skippedTargets) > 0 {
+				return exiterr.Conflict("plan contains conflicts", "resolve conflicts or rerun with --force", nil)
+			}
+			return nil
 		},
 	}
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "Back up conflicting regular files before replacing")
@@ -349,7 +495,7 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 		debug, _ := cmd.PersistentFlags().GetBool("debug")
 		if _, ok := exiterr.As(err); ok {
 			isConflictCommand := code == exiterr.CodeConflict &&
-				len(args) > 0 && args[0] == "plan"
+				len(args) > 0 && (args[0] == "plan" || args[0] == "apply")
 			if isConflictCommand {
 				return code
 			}
@@ -387,3 +533,72 @@ func isUsageError(err error) bool {
 		strings.Contains(msg, "flag needs an argument")
 }
 
+func reasonShort(reason string) string {
+	switch reason {
+	case "regular file exists; use --force":
+		return "regular file exists"
+	case "directory exists":
+		return "directory exists"
+	case "external symlink exists":
+		return "external symlink exists"
+	default:
+		return reason
+	}
+}
+
+func abbreviateTarget(path, targetDir string) string {
+	rel, err := filepath.Rel(targetDir, path)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		if rel == "." {
+			return "~"
+		}
+		return filepath.Join("~", rel)
+	}
+	return path
+}
+
+func verifyConflictState(action core.PlanAction, sourceDir string) error {
+	info, err := os.Lstat(action.Target)
+	if err != nil {
+		return fmt.Errorf("inspect target %q: %w", action.Target, err)
+	}
+	if action.State == core.StateDirectory {
+		if info.IsDir() {
+			return nil
+		}
+		return fmt.Errorf("target %q drifted from directory to %s", action.Target, info.Mode().String())
+	}
+	if action.State == core.StateRegularFile {
+		if info.Mode().IsRegular() {
+			return nil
+		}
+		return fmt.Errorf("target %q drifted from regular file to %s", action.Target, info.Mode().String())
+	}
+	if action.State == core.StateExternalSymlink {
+		if info.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("target %q drifted from external symlink", action.Target)
+		}
+		inside, err := pathutil.IsInsideDir(sourceDir, action.Target)
+		if err != nil {
+			return err
+		}
+		if inside {
+			return fmt.Errorf("target %q drifted to managed symlink", action.Target)
+		}
+		return nil
+	}
+	if action.State == core.StateManagedSymlink {
+		if info.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("target %q drifted from managed symlink", action.Target)
+		}
+		inside, err := pathutil.IsInsideDir(sourceDir, action.Target)
+		if err != nil {
+			return err
+		}
+		if !inside {
+			return fmt.Errorf("target %q drifted to external symlink", action.Target)
+		}
+		return nil
+	}
+	return fmt.Errorf("unsupported conflict state %q", action.State)
+}

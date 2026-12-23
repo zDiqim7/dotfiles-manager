@@ -154,3 +154,89 @@ func TestRenderPlanPlainAndJSONIgnoreTerminalEnvironment(t *testing.T) {
 	}
 }
 
+func TestRenderApplyHumanPlainJSONAndNoop(t *testing.T) {
+	home := "/home/alex"
+	result := &ApplyResult{
+		Actions: []ApplyAction{
+			{Action: "created", Source: "/home/alex/.local/share/teto/files/.config/nano/nanorc", Target: "/home/alex/.config/nano/nanorc"},
+			{Action: "removed", Target: "/home/alex/.oldrc", Reason: "broken managed symlink"},
+			{Action: "skipped", Target: "/home/alex/.gitconfig", Reason: "regular file exists"},
+		},
+		Summary: ApplySummary{Created: 1, Removed: 1, Skipped: 1},
+	}
+	var human bytes.Buffer
+	if err := RenderApply(&human, result, PlanHuman, home, home, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"✓ created", "- removed", "! skipped", "Applied  1 created · 1 removed · 1 skipped"} {
+		if !strings.Contains(human.String(), text) {
+			t.Errorf("apply human missing %q:\n%s", text, human.String())
+		}
+	}
+	if strings.Contains(human.String(), "\x1b[") {
+		t.Fatal("NO_COLOR apply human contains ANSI")
+	}
+
+	var plain bytes.Buffer
+	if err := RenderApply(&plain, result, PlanPlain, home, home, true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plain.String(), "CREATED\t~/.config/nano/nanorc") ||
+		!strings.Contains(plain.String(), "REMOVED\t~/.oldrc") ||
+		!strings.Contains(plain.String(), "SKIPPED\t~/.gitconfig") {
+		t.Fatalf("unexpected apply plain:\n%s", plain.String())
+	}
+
+	var machine bytes.Buffer
+	if err := RenderApply(&machine, result, PlanJSON, home, home, true); err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		SchemaVersion int           `json:"schema_version"`
+		Summary       ApplySummary  `json:"summary"`
+		Actions       []ApplyAction `json:"actions"`
+	}
+	if err := json.Unmarshal(machine.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.SchemaVersion != 1 || payload.Summary.Created != 1 || len(payload.Actions) != 3 {
+		t.Fatalf("unexpected apply JSON: %+v", payload)
+	}
+
+	var noop bytes.Buffer
+	if err := RenderApply(&noop, &ApplyResult{}, PlanHuman, home, home, true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(noop.String(), "✓ Nothing to do. Everything is up to date.") {
+		t.Fatalf("missing apply noop output:\n%s", noop.String())
+	}
+}
+
+func TestRenderApplyDryRunUsesPreviewWording(t *testing.T) {
+	result := &ApplyResult{
+		DryRun: true,
+		Actions: []ApplyAction{
+			{Action: "created", Target: "/home/alex/.config/nano/nanorc"},
+			{Action: "removed", Target: "/home/alex/.oldrc"},
+			{Action: "skipped", Target: "/home/alex/.gitconfig", Reason: "regular file exists"},
+		},
+		Summary: ApplySummary{Created: 1, Removed: 1, Skipped: 1},
+	}
+	var out bytes.Buffer
+	if err := RenderApply(&out, result, PlanHuman, "/home/alex", "/home/alex", true); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{
+		"+ create", "- clean", "! skip", "Dry run  1 create · 1 clean · 1 skip",
+	} {
+		if !strings.Contains(out.String(), text) {
+			t.Errorf("dry-run apply missing %q:\n%s", text, out.String())
+		}
+	}
+	for _, pastTense := range []string{"✓ created", "- removed", "! skipped", "Applied"} {
+		if strings.Contains(out.String(), pastTense) {
+			t.Errorf("dry-run apply contains past-tense wording %q:\n%s", pastTense, out.String())
+		}
+	}
+}
+

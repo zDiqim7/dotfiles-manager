@@ -55,6 +55,29 @@ const (
 	PlanJSON
 )
 
+type ApplyAction struct {
+	Action string `json:"action"`
+	State  string `json:"state"`
+	Source string `json:"source"`
+	Target string `json:"target"`
+	Reason string `json:"reason,omitempty"`
+	Backup string `json:"backup,omitempty"`
+}
+
+type ApplySummary struct {
+	Created  int `json:"created"`
+	Linked   int `json:"linked"`
+	Removed  int `json:"removed"`
+	Replaced int `json:"replaced"`
+	Skipped  int `json:"skipped"`
+}
+
+type ApplyResult struct {
+	Actions []ApplyAction
+	Summary ApplySummary
+	DryRun  bool
+}
+
 var ansiCSI = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
 
 func DetectTTY(stdin, stdout, stderr *os.File) TTYState {
@@ -237,6 +260,172 @@ func renderJSON(w io.Writer, plan *core.Plan, home string) error {
 	encoder.SetEscapeHTML(false)
 	encoder.SetIndent("", "  ")
 	return encoder.Encode(payload)
+}
+
+func RenderApply(w io.Writer, result *ApplyResult, format PlanFormat, home string, targetDir string, noColor bool) error {
+	if result == nil {
+		return fmt.Errorf("apply result is required")
+	}
+	switch format {
+	case PlanPlain:
+		for _, action := range result.Actions {
+			verb := action.Action
+			if result.DryRun {
+				switch action.Action {
+				case "created":
+					verb = "create"
+				case "removed":
+					verb = "clean"
+				case "skipped":
+					verb = "skip"
+				case "replaced":
+					verb = "replace"
+				}
+			}
+			if _, err := fmt.Fprintf(w, "%s\t%s\n", strings.ToUpper(verb), abbreviate(action.Target, home)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case PlanJSON:
+		actions := append([]ApplyAction(nil), result.Actions...)
+		for i := range actions {
+			if result.DryRun {
+				switch actions[i].Action {
+				case "created":
+					actions[i].Action = "create"
+				case "removed":
+					actions[i].Action = "clean"
+				case "skipped":
+					actions[i].Action = "skip"
+				case "replaced":
+					actions[i].Action = "replace"
+				}
+			}
+			actions[i].Source = abbreviate(actions[i].Source, home)
+			actions[i].Target = abbreviate(actions[i].Target, home)
+			actions[i].Backup = abbreviate(actions[i].Backup, home)
+		}
+		payload := struct {
+			SchemaVersion int           `json:"schema_version"`
+			Summary       ApplySummary  `json:"summary"`
+			Actions       []ApplyAction `json:"actions"`
+		}{1, result.Summary, actions}
+		encoder := json.NewEncoder(w)
+		encoder.SetEscapeHTML(false)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(payload)
+	case PlanHuman:
+		if result.Summary.Created == 0 && result.Summary.Linked == 0 &&
+			result.Summary.Removed == 0 && result.Summary.Replaced == 0 &&
+			result.Summary.Skipped == 0 {
+			_, err := fmt.Fprintf(w, "%s %s\n",
+				Style(w, "✓", Green, ColorOptions{NoColor: noColor}),
+				Style(w, "Nothing to do. Everything is up to date.", Green, ColorOptions{NoColor: noColor}),
+			)
+			return err
+		}
+		width := 0
+		targetLabels := make([]string, len(result.Actions))
+		for i, action := range result.Actions {
+			targetLabels[i] = targetRelative(action.Target, targetDir)
+			if len(targetLabels[i]) > width {
+				width = len(targetLabels[i])
+			}
+		}
+		for i, action := range result.Actions {
+			symbol, verb, color := "?", action.Action, Text
+			if result.DryRun {
+				switch action.Action {
+				case "created":
+					symbol, verb, color = "+", "create", Green
+				case "linked":
+					symbol, verb, color = "=", "linked", Blue
+				case "skipped":
+					symbol, verb, color = "!", "skip", Peach
+				case "removed":
+					symbol, verb, color = "-", "clean", Red
+				case "replaced":
+					symbol, verb, color = "+", "replace", Green
+				}
+			} else {
+				switch action.Action {
+				case "created":
+					symbol, verb, color = "✓", "created", Green
+				case "linked":
+					symbol, verb, color = "=", "linked", Blue
+				case "skipped":
+					symbol, verb, color = "!", "skipped", Peach
+				case "removed":
+					symbol, verb, color = "-", "removed", Red
+				case "replaced":
+					symbol, verb, color = "✓", "replaced", Green
+				}
+			}
+			prefix := Style(w, symbol, color, ColorOptions{NoColor: noColor}) + " " +
+				Style(w, verb, color, ColorOptions{NoColor: noColor}) +
+				strings.Repeat(" ", max(0, 9-len(verb))) + "  "
+			detail := action.Reason
+			if action.Backup != "" {
+				detail = "backed up -> " + abbreviate(action.Backup, home)
+			}
+			if detail == "" {
+				if _, err := fmt.Fprintf(w, "%s%-*s\n", prefix, width, targetLabels[i]); err != nil {
+					return err
+				}
+			} else {
+				if _, err := fmt.Fprintf(w, "%s%-*s    %s\n", prefix, width, targetLabels[i], detail); err != nil {
+					return err
+				}
+			}
+		}
+		counts := []struct {
+			count int
+			name  string
+			color string
+		}{
+			{result.Summary.Created, "created", Green},
+			{result.Summary.Removed, "removed", Red},
+			{result.Summary.Skipped, "skipped", Peach},
+			{result.Summary.Linked, "linked", Blue},
+			{result.Summary.Replaced, "replaced", Green},
+		}
+		if result.DryRun {
+			fmt.Fprint(w, "\nDry run")
+		} else {
+			fmt.Fprint(w, "\nApplied")
+		}
+		first := true
+		for _, item := range counts {
+			if item.count == 0 {
+				continue
+			}
+			name := item.name
+			if result.DryRun {
+				switch name {
+				case "created":
+					name = "create"
+				case "removed":
+					name = "clean"
+				case "skipped":
+					name = "skip"
+				case "replaced":
+					name = "replace"
+				}
+			}
+			if first {
+				fmt.Fprint(w, "  ")
+				first = false
+			} else {
+				fmt.Fprint(w, " · ")
+			}
+			fmt.Fprint(w, Style(w, fmt.Sprintf("%d %s", item.count, name), item.color, ColorOptions{NoColor: noColor}))
+		}
+		fmt.Fprintln(w)
+		return nil
+	default:
+		return fmt.Errorf("unknown apply format %d", format)
+	}
 }
 
 func actionPresentation(action core.Action) (string, string) {
