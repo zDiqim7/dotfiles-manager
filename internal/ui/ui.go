@@ -2,6 +2,7 @@
 package ui
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -89,6 +90,51 @@ type AddAction struct {
 type AddResult struct {
 	Summary map[string]int `json:"summary"`
 	Actions []AddAction    `json:"actions"`
+}
+
+type CleanAction struct {
+	Action string `json:"action"`
+	State  string `json:"state"`
+	Source string `json:"source"`
+	Target string `json:"target"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type CleanResult struct {
+	Summary map[string]int `json:"summary"`
+	Actions []CleanAction  `json:"actions"`
+	DryRun  bool
+	Noop    bool
+}
+
+type RestoreAction struct {
+	Action string `json:"action"`
+	State  string `json:"state"`
+	Source string `json:"source"`
+	Target string `json:"target"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type RestoreResult struct {
+	Summary map[string]int  `json:"summary"`
+	Actions []RestoreAction `json:"actions"`
+	DryRun  bool
+}
+
+func Confirm(in io.Reader, out io.Writer, isInteractive bool, prompt string) (bool, error) {
+	if !isInteractive {
+		return false, fmt.Errorf("confirmation unavailable in non-interactive mode")
+	}
+	if _, err := fmt.Fprint(out, prompt); err != nil {
+		return false, err
+	}
+	reader := bufio.NewReader(in)
+	answer, err := reader.ReadString('\n')
+	if err != nil {
+		return false, nil
+	}
+	answer = strings.ToLower(strings.TrimSpace(answer))
+	return answer == "y" || answer == "yes", nil
 }
 
 var ansiCSI = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
@@ -344,6 +390,120 @@ func relativeSource(source, targetDir string) string {
 		return "files/" + strings.TrimPrefix(slash[index+len("/files/"):], "/")
 	}
 	return source
+}
+
+func RenderClean(w io.Writer, result *CleanResult, format PlanFormat, home string, targetDir string, noColor bool) error {
+	if result == nil {
+		return fmt.Errorf("clean result is required")
+	}
+	switch format {
+	case PlanPlain:
+		for _, action := range result.Actions {
+			verb := "REMOVED"
+			if result.DryRun {
+				verb = "CLEAN"
+			}
+			if _, err := fmt.Fprintf(w, "%s\t%s\n", verb, abbreviate(action.Target, home)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case PlanJSON:
+		actions := append([]CleanAction(nil), result.Actions...)
+		for i := range actions {
+			actions[i].Source = abbreviate(actions[i].Source, home)
+			actions[i].Target = abbreviate(actions[i].Target, home)
+		}
+		payload := struct {
+			SchemaVersion int            `json:"schema_version"`
+			Summary       map[string]int `json:"summary"`
+			Actions       []CleanAction  `json:"actions"`
+		}{1, result.Summary, actions}
+		encoder := json.NewEncoder(w)
+		encoder.SetEscapeHTML(false)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(payload)
+	case PlanHuman:
+		if result.Noop {
+			_, err := fmt.Fprintf(w, "%s %s\n",
+				Style(w, "✓", Green, ColorOptions{NoColor: noColor}),
+				Style(w, "Nothing to clean. No broken managed symlinks.", Green, ColorOptions{NoColor: noColor}),
+			)
+			return err
+		}
+		for _, action := range result.Actions {
+			symbol, verb, color, detail := "-", "removed", Red, ""
+			if result.DryRun {
+				symbol, verb, color = "-", "clean", Red
+				detail = "broken managed symlink"
+			}
+			prefix := Style(w, symbol, color, ColorOptions{NoColor: noColor}) + " " +
+				Style(w, verb, color, ColorOptions{NoColor: noColor}) +
+				strings.Repeat(" ", max(0, 9-len(verb))) + "  "
+			targetLabel := targetRelative(action.Target, targetDir)
+			if detail == "" {
+				fmt.Fprintf(w, "%s%s\n", prefix, targetLabel)
+			} else {
+				fmt.Fprintf(w, "%s%-24s    %s\n", prefix, targetLabel, detail)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown clean format %d", format)
+	}
+}
+
+func RenderRestore(w io.Writer, result *RestoreResult, format PlanFormat, home string, targetDir string, noColor bool) error {
+	if result == nil {
+		return fmt.Errorf("restore result is required")
+	}
+	switch format {
+	case PlanPlain:
+		for _, action := range result.Actions {
+			verb := "RESTORED"
+			if result.DryRun {
+				verb = "RESTORE"
+			}
+			if _, err := fmt.Fprintf(w, "%s\t%s\n", verb, abbreviate(action.Target, home)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case PlanJSON:
+		actions := append([]RestoreAction(nil), result.Actions...)
+		for i := range actions {
+			actions[i].Source = abbreviate(actions[i].Source, home)
+			actions[i].Target = abbreviate(actions[i].Target, home)
+		}
+		payload := struct {
+			SchemaVersion int             `json:"schema_version"`
+			Summary       map[string]int  `json:"summary"`
+			Actions       []RestoreAction `json:"actions"`
+		}{1, result.Summary, actions}
+		encoder := json.NewEncoder(w)
+		encoder.SetEscapeHTML(false)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(payload)
+	case PlanHuman:
+		for _, action := range result.Actions {
+			symbol, verb, color := "✓", "restored", Green
+			detail := "copied from " + relativeSource(action.Source, targetDir)
+			if result.DryRun {
+				symbol, verb, color = "+", "restore", Green
+				detail = "would copy from " + relativeSource(action.Source, targetDir)
+			}
+			prefix := Style(w, symbol, color, ColorOptions{NoColor: noColor}) + " " +
+				Style(w, verb, color, ColorOptions{NoColor: noColor}) +
+				strings.Repeat(" ", max(0, 9-len(verb))) + "  "
+			fmt.Fprintf(w, "%s%-24s    %s\n", prefix, targetRelative(action.Target, targetDir), detail)
+		}
+		if result.DryRun {
+			fmt.Fprintln(w, "Nothing changed. teto plan will show this file as conflict unless removed from the repo.")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown restore format %d", format)
+	}
 }
 
 func RenderApply(w io.Writer, result *ApplyResult, format PlanFormat, home string, targetDir string, noColor bool) error {
