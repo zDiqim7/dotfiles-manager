@@ -107,7 +107,7 @@ func TestE2ESlice0And1(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("--version exit %d, stderr: %s", code, stderr)
 		}
-		if !strings.Contains(stdout, "teto v0.2.0") {
+		if !strings.Contains(stdout, "teto vdev") {
 			t.Fatalf("unexpected --version output: %q", stdout)
 		}
 
@@ -115,11 +115,8 @@ func TestE2ESlice0And1(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("-v plan exit %d, stderr: %s", code, stderr)
 		}
-		if strings.Contains(stdout, "teto v0.2.0") {
+		if strings.Contains(stdout, "teto vdev") {
 			t.Fatalf("-v should mean verbose, not version; stdout=%q", stdout)
-		}
-		if strings.Contains(stdout, "teto v0.2.0") {
-			t.Fatalf("-v should not print the version, stdout=%q", stdout)
 		}
 	})
 
@@ -404,8 +401,11 @@ func TestE2ESlice5CleanAndRestore(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("clean --no-input exit=%d stderr=%q", code, stderr)
 		}
-		if !strings.Contains(stderr, "Rerun with --yes to remove them") {
-			t.Fatalf("missing --yes hint: %q", stderr)
+		if !strings.Contains(stderr, "error: confirmation required to remove broken managed symlinks") {
+			t.Fatalf("unexpected clean --no-input stderr error: %q", stderr)
+		}
+		if strings.Count(stderr, "Rerun with --yes to remove them") != 1 {
+			t.Fatalf("expected single --yes hint in stderr, got: %q", stderr)
 		}
 		if _, err := os.Lstat(managed); err != nil {
 			t.Fatalf("clean --no-input removed symlink: %v", err)
@@ -558,6 +558,9 @@ func TestE2ESlice5CleanAndRestore(t *testing.T) {
 		}
 		if !strings.Contains(stderr, "regular file") {
 			t.Fatalf("restore refusal stderr missing reason: %q", stderr)
+		}
+		if !strings.Contains(stderr, "Hint: Inspect the file or run teto plan to compare it against the repo copy.") {
+			t.Fatalf("restore refusal stderr missing actionable hint: %q", stderr)
 		}
 		info, err := os.Lstat(target)
 		if err != nil || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o600 {

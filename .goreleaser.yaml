@@ -21,9 +21,7 @@ builds:
     flags:
       - -trimpath
     ldflags:
-      # Version is currently a const in internal/cli/root.go, so -X injection
-      # is intentionally omitted here. Change it to a var to inject {{.Version}}.
-      - -s -w
+      - -s -w -X teto/internal/cli.Version={{.Version}}
 
 archives:
   - id: default

@@ -502,7 +502,7 @@ func RestoreFile(cfg *config.Config, targetArg string, opts RestoreOptions) (*Re
 		return nil, &AddError{Code: 1, Message: "directory cannot be restored", Hint: "restore only managed files"}
 	}
 	if info.Mode()&os.ModeSymlink == 0 {
-		return nil, &AddError{Code: 1, Message: "target is a regular file; refusing to overwrite", Hint: "restore refuses externally overwritten files"}
+		return nil, &AddError{Code: 1, Message: "target is a regular file; refusing to overwrite", Hint: "Inspect the file or run teto plan to compare it against the repo copy."}
 	}
 
 	linkText, err := os.Readlink(targetAbs)

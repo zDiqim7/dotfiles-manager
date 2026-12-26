@@ -21,7 +21,7 @@ import (
 	"teto/internal/ui"
 )
 
-const Version = "0.2.0"
+var Version = "dev"
 
 // Options holds global persistent flags for a single CLI invocation.
 type Options struct {
@@ -430,8 +430,7 @@ func newCleanCmd(opts *Options) *cobra.Command {
 					interactive = term.IsTerminal(int(f.Fd()))
 				}
 				if opts.NoInput || opts.JSON || opts.Plain || !interactive {
-					fmt.Fprintln(cmd.ErrOrStderr(), "clean requires confirmation. Rerun with --yes to remove them")
-					return exiterr.New(exiterr.CodeRuntime, "broken managed symlinks were not removed", "Rerun with --yes to remove them")
+					return exiterr.New(exiterr.CodeRuntime, "confirmation required to remove broken managed symlinks", "Rerun with --yes to remove them")
 				}
 				for _, action := range result.Actions {
 					fmt.Fprintf(cmd.ErrOrStderr(), "  %s\n", abbreviateTarget(action.Target, opts.LoadedConfig.TargetDir))
