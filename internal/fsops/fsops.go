@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"teto/internal/config"
+	"teto/internal/core"
 	"teto/internal/pathutil"
 )
 
@@ -403,4 +404,198 @@ func ApplyCreate(sourceAbs, targetAbs string) error {
 		return err
 	}
 	return ReplaceWithSymlink(sourceAbs, targetAbs)
+}
+
+type CleanOptions struct {
+	DryRun bool
+}
+
+type CleanResult struct {
+	Actions []core.PlanAction
+	DryRun  bool
+	Noop    bool
+}
+
+func CleanBrokenLinks(cfg *config.Config, opts CleanOptions) (*CleanResult, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("configuration is required")
+	}
+	plan, err := core.BuildPlan(cfg)
+	if err != nil {
+		return nil, err
+	}
+	result := &CleanResult{Actions: make([]core.PlanAction, 0), DryRun: opts.DryRun}
+	for _, action := range plan.Actions {
+		if action.Action == core.ActionClean {
+			result.Actions = append(result.Actions, action)
+		}
+	}
+	if len(result.Actions) == 0 {
+		result.Noop = true
+		return result, nil
+	}
+	if opts.DryRun {
+		return result, nil
+	}
+	for _, action := range result.Actions {
+		if err := RemoveBrokenManagedSymlink(plan.SourceDir, action.Target); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+type RestoreOptions struct {
+	DryRun bool
+}
+
+type RestoreResult struct {
+	Source string
+	Target string
+	DryRun bool
+}
+
+func RestoreFile(cfg *config.Config, targetArg string, opts RestoreOptions) (*RestoreResult, error) {
+	if cfg == nil {
+		return nil, &AddError{Code: 1, Message: "configuration is required", Hint: "Run teto init"}
+	}
+	filesDir, err := filepath.Abs(sourceFilesDir(cfg))
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot resolve source directory", Hint: "Run teto init", Cause: err}
+	}
+	if info, err := os.Stat(filesDir); err != nil || !info.IsDir() {
+		return nil, &AddError{Code: 1, Message: "dotfiles files directory does not exist", Hint: "Run teto init", Cause: err}
+	}
+	if targetArg == "~" {
+		targetArg = cfg.TargetDir
+	} else if strings.HasPrefix(targetArg, "~/"+string(os.PathSeparator)) || strings.HasPrefix(targetArg, "~/") {
+		targetArg = filepath.Join(cfg.TargetDir, strings.TrimPrefix(targetArg, "~/"))
+	}
+	targetAbs, err := filepath.Abs(targetArg)
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot resolve target path", Hint: "check the path and try again", Cause: err}
+	}
+	targetAbs = filepath.Clean(targetAbs)
+	targetDirAbs, err := filepath.Abs(cfg.TargetDir)
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot resolve target directory", Hint: "check target_dir configuration", Cause: err}
+	}
+	targetParentAbs := filepath.Dir(targetAbs)
+	inside, err := pathutil.IsInsideDir(targetDirAbs, targetParentAbs)
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot validate target path", Hint: "check target directory permissions", Cause: err}
+	}
+	if !inside {
+		return nil, &AddError{Code: 1, Message: "target is outside target_dir", Hint: "choose a managed symlink inside target_dir"}
+	}
+	if targetAbs == filepath.Clean(targetDirAbs) {
+		return nil, &AddError{Code: 1, Message: "target is outside target_dir", Hint: "choose a managed symlink inside target_dir"}
+	}
+	info, err := os.Lstat(targetAbs)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, &AddError{Code: 1, Message: "file does not exist", Hint: "check the path and try again"}
+	}
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot inspect target", Hint: "check path permissions", Cause: err}
+	}
+	if info.IsDir() {
+		return nil, &AddError{Code: 1, Message: "directory cannot be restored", Hint: "restore only managed files"}
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return nil, &AddError{Code: 1, Message: "target is a regular file; refusing to overwrite", Hint: "restore refuses externally overwritten files"}
+	}
+
+	linkText, err := os.Readlink(targetAbs)
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot read managed symlink", Hint: "check the symlink and rerun", Cause: err}
+	}
+	if !filepath.IsAbs(linkText) {
+		linkText = filepath.Join(filepath.Dir(targetAbs), linkText)
+	}
+	sourceAbs, err := filepath.Abs(linkText)
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot resolve managed symlink", Hint: "check the symlink target", Cause: err}
+	}
+	insideSource, err := pathutil.IsInsideDir(filesDir, sourceAbs)
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot validate managed symlink", Hint: "check source permissions", Cause: err}
+	}
+	if !insideSource {
+		return nil, &AddError{Code: 1, Message: "external symlink cannot be restored", Hint: "replace it with a managed file first"}
+	}
+	resolvedSource, err := filepath.EvalSymlinks(sourceAbs)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, &AddError{Code: 1, Message: "broken managed symlink cannot be restored", Hint: "Run teto clean"}
+	}
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot resolve managed symlink source", Hint: "check source permissions", Cause: err}
+	}
+	sourceInfo, err := os.Lstat(resolvedSource)
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot inspect managed source", Hint: "check source permissions", Cause: err}
+	}
+	if sourceInfo.IsDir() {
+		return nil, &AddError{Code: 1, Message: "managed source is a directory", Hint: "restore only managed files"}
+	}
+	if sourceInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, &AddError{Code: 1, Message: "managed source is not a regular file", Hint: "check the source file"}
+	}
+	if opts.DryRun {
+		return &RestoreResult{Source: resolvedSource, Target: targetAbs, DryRun: true}, nil
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(targetAbs), ".teto-restore-*")
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot create restore temporary file", Hint: "check target directory permissions", Cause: err}
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			tmp.Close()
+			os.Remove(tmpPath)
+		}
+	}()
+	source, err := os.Open(resolvedSource)
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot open managed source", Hint: "check source permissions", Cause: err}
+	}
+	_, copyErr := io.Copy(tmp, source)
+	source.Close()
+	if copyErr != nil {
+		return nil, &AddError{Code: 1, Message: "cannot copy managed source", Hint: "check source and target permissions", Cause: copyErr}
+	}
+	if err := tmp.Chmod(sourceInfo.Mode().Perm()); err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot preserve managed source mode", Hint: "check target directory permissions", Cause: err}
+	}
+	if err := tmp.Sync(); err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot sync restored file", Hint: "check target directory permissions", Cause: err}
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot close restored file", Hint: "check target directory permissions", Cause: err}
+	}
+
+	currentInfo, err := os.Lstat(targetAbs)
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "TOCTOU restore recheck failed", Hint: "rerun teto plan and verify the target", Cause: err}
+	}
+	if currentInfo.Mode()&os.ModeSymlink == 0 {
+		return nil, &AddError{Code: 1, Message: "TOCTOU refusal: target changed from managed symlink", Hint: "rerun restore only after preserving the current file"}
+	}
+	currentLink, err := os.Readlink(targetAbs)
+	if err != nil {
+		return nil, &AddError{Code: 1, Message: "TOCTOU restore recheck failed", Hint: "rerun restore and verify the symlink", Cause: err}
+	}
+	if !filepath.IsAbs(currentLink) {
+		currentLink = filepath.Join(filepath.Dir(targetAbs), currentLink)
+	}
+	currentAbs, err := filepath.Abs(currentLink)
+	if err != nil || filepath.Clean(currentAbs) != filepath.Clean(sourceAbs) {
+		return nil, &AddError{Code: 1, Message: "TOCTOU refusal: managed symlink changed", Hint: "rerun restore only after verifying the link"}
+	}
+	if err := os.Rename(tmpPath, targetAbs); err != nil {
+		return nil, &AddError{Code: 1, Message: "cannot atomically replace managed symlink", Hint: "check target directory permissions", Cause: err}
+	}
+	cleanup = false
+	return &RestoreResult{Source: resolvedSource, Target: targetAbs}, nil
 }

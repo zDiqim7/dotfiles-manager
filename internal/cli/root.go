@@ -58,7 +58,7 @@ func NewRootCmd() *cobra.Command {
   teto plan                        Preview pending symlink changes (read-only)
   teto apply --force               Apply changes, backing up conflicting files
   teto clean                       Remove broken symlinks managed by teto
-  teto restore ~/.bashrc           Convert a managed symlink back to a file
+  teto restore ~/.config/micro/settings.json  Convert a managed symlink back to a file
 `),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if opts.ShowVer {
@@ -414,23 +414,134 @@ func newCleanCmd(opts *Options) *cobra.Command {
 		Short: "Remove broken symlinks pointing inside the teto repo",
 		Args:  exactArgs(0),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_ = force
-			return stubRun(cmd, opts, "clean")
+			if opts.LoadedConfig == nil {
+				return exiterr.Runtime("configuration was not loaded", "rerun teto clean", nil)
+			}
+			result, err := fsops.CleanBrokenLinks(opts.LoadedConfig, fsops.CleanOptions{DryRun: true})
+			if err != nil {
+				if strings.Contains(err.Error(), "source") {
+					return exiterr.Runtime("cannot read the dotfiles source directory", "Run teto init", err)
+				}
+				return exiterr.Runtime("failed to clean broken links", "rerun plan and verify the targets", err)
+			}
+			if len(result.Actions) > 0 && !opts.DryRun && !opts.Yes && !force {
+				interactive := false
+				if f, ok := cmd.InOrStdin().(*os.File); ok {
+					interactive = term.IsTerminal(int(f.Fd()))
+				}
+				if opts.NoInput || opts.JSON || opts.Plain || !interactive {
+					fmt.Fprintln(cmd.ErrOrStderr(), "clean requires confirmation. Rerun with --yes to remove them")
+					return exiterr.New(exiterr.CodeRuntime, "broken managed symlinks were not removed", "Rerun with --yes to remove them")
+				}
+				for _, action := range result.Actions {
+					fmt.Fprintf(cmd.ErrOrStderr(), "  %s\n", abbreviateTarget(action.Target, opts.LoadedConfig.TargetDir))
+				}
+				approved, err := ui.Confirm(cmd.InOrStdin(), cmd.ErrOrStderr(), true, fmt.Sprintf("Remove %d broken symlink(s)? [y/N] ", len(result.Actions)))
+				if err != nil {
+					return exiterr.Runtime("failed to read confirmation", "rerun with --yes or --no-input", err)
+				}
+				if !approved {
+					fmt.Fprintln(cmd.ErrOrStderr(), "clean declined")
+					return exiterr.New(exiterr.CodeRuntime, "clean declined", "rerun with --yes to remove broken managed symlinks")
+				}
+				result, err = fsops.CleanBrokenLinks(opts.LoadedConfig, fsops.CleanOptions{})
+				if err != nil {
+					return exiterr.Runtime("failed to clean broken links", "rerun plan and verify the targets", err)
+				}
+			}
+			if len(result.Actions) > 0 && !opts.DryRun && (opts.Yes || force) {
+				result, err = fsops.CleanBrokenLinks(opts.LoadedConfig, fsops.CleanOptions{})
+				if err != nil {
+					return exiterr.Runtime("failed to clean broken links", "rerun plan and verify the targets", err)
+				}
+			}
+			format := ui.PlanHuman
+			switch {
+			case opts.JSON:
+				format = ui.PlanJSON
+			case opts.Plain:
+				format = ui.PlanPlain
+			}
+			uiResult := &ui.CleanResult{
+				Summary: map[string]int{"removed": len(result.Actions), "clean": len(result.Actions)},
+				Actions: make([]ui.CleanAction, 0, len(result.Actions)),
+				DryRun:  result.DryRun,
+				Noop:    result.Noop,
+			}
+			for _, action := range result.Actions {
+				uiResult.Actions = append(uiResult.Actions, ui.CleanAction{
+					Action: "removed", State: string(action.State), Source: action.Source, Target: action.Target, Reason: action.Reason,
+				})
+			}
+			noColor := opts.NoColor || opts.LoadedConfig.NoColor
+			if err := ui.RenderClean(cmd.OutOrStdout(), uiResult, format, os.Getenv("HOME"), opts.LoadedConfig.TargetDir, noColor); err != nil {
+				return exiterr.Runtime("failed to render clean output", "check stdout and try again", err)
+			}
+			return nil
 		},
 	}
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "Remove broken managed symlinks without prompting")
+	cmd.Flags().BoolVarP(&opts.Yes, "yes", "y", false, "Remove broken managed symlinks without prompting")
+	cmd.Flags().BoolVar(&opts.NoInput, "no-input", false, "Never prompt")
+	cmd.Flags().BoolVarP(&opts.DryRun, "dry-run", "n", false, "Preview without changing disk")
+	cmd.Flags().BoolVar(&opts.JSON, "json", false, "Machine-readable JSON output")
+	cmd.Flags().BoolVar(&opts.Plain, "plain", false, "Tab-separated plain output")
+	cmd.Flags().BoolVar(&opts.NoColor, "no-color", false, "Disable ANSI colors")
+	cmd.Flags().StringVar(&opts.SourceDir, "source", "", "Override dotfiles source repository directory")
 	return cmd
 }
 
 func newRestoreCmd(opts *Options) *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "restore <path>",
 		Short: "Convert a managed symlink back into a regular file",
 		Args:  exactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return stubRun(cmd, opts, "restore")
+			if opts.LoadedConfig == nil {
+				return exiterr.Runtime("configuration was not loaded", "rerun teto restore", nil)
+			}
+			result, err := fsops.RestoreFile(opts.LoadedConfig, args[0], fsops.RestoreOptions{DryRun: opts.DryRun})
+			if err != nil {
+				var addErr *fsops.AddError
+				if errors.As(err, &addErr) {
+					return exiterr.Wrap(addErr.Code, addErr.Message, addErr.Hint, addErr.Cause)
+				}
+				return exiterr.Runtime("failed to restore file", "check source and target permissions", err)
+			}
+			format := ui.PlanHuman
+			switch {
+			case opts.JSON:
+				format = ui.PlanJSON
+			case opts.Plain:
+				format = ui.PlanPlain
+			}
+			action := ui.RestoreAction{
+				Action: "restored",
+				State:  "managed_symlink",
+				Source: result.Source,
+				Target: result.Target,
+			}
+			if result.DryRun {
+				action.Action = "restore"
+			}
+			uiResult := &ui.RestoreResult{
+				Summary: map[string]int{"restored": 1, "restore": 0},
+				Actions: []ui.RestoreAction{action},
+				DryRun:  result.DryRun,
+			}
+			noColor := opts.NoColor || opts.LoadedConfig.NoColor
+			if err := ui.RenderRestore(cmd.OutOrStdout(), uiResult, format, os.Getenv("HOME"), opts.LoadedConfig.TargetDir, noColor); err != nil {
+				return exiterr.Runtime("failed to render restore output", "check stdout and try again", err)
+			}
+			return nil
 		},
 	}
+	cmd.Flags().StringVar(&opts.SourceDir, "source", "", "Override dotfiles source repository directory")
+	cmd.Flags().BoolVarP(&opts.DryRun, "dry-run", "n", false, "Preview without changing disk")
+	cmd.Flags().BoolVar(&opts.JSON, "json", false, "Machine-readable JSON output")
+	cmd.Flags().BoolVar(&opts.Plain, "plain", false, "Tab-separated plain output")
+	cmd.Flags().BoolVar(&opts.NoColor, "no-color", false, "Disable ANSI colors")
+	return cmd
 }
 
 func stubRun(cmd *cobra.Command, opts *Options, name string) error {
@@ -533,9 +644,7 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 		code := exiterr.ExitCode(err)
 		debug, _ := cmd.PersistentFlags().GetBool("debug")
 		if _, ok := exiterr.As(err); ok {
-			isConflictCommand := code == exiterr.CodeConflict &&
-				len(args) > 0 && (args[0] == "plan" || args[0] == "apply")
-			if isConflictCommand {
+			if code == exiterr.CodeConflict {
 				return code
 			}
 			if optsJSON, _ := cmd.Flags().GetBool("json"); optsJSON && code == exiterr.CodeConflict {

@@ -182,6 +182,7 @@ func TestE2ESlice0And1(t *testing.T) {
 	})
 
 	t.Run("unknown TOML key warns on stderr", func(t *testing.T) {
+		env, _, _, _ := planningEnv(t)
 		cfgFile := filepath.Join(t.TempDir(), "teto.toml")
 		if err := os.WriteFile(cfgFile, []byte("bogus_option = 42\n"), 0o644); err != nil {
 			t.Fatal(err)
@@ -332,6 +333,275 @@ func TestE2ESlice4Add(t *testing.T) {
 		}
 		if strings.Contains(stderr, "error: plan contains conflicts") || strings.Contains(stderr, "Hint: resolve conflicts") {
 			t.Fatalf("duplicate apply conflict error present: %q", stderr)
+		}
+	})
+}
+
+func TestE2ESlice5CleanAndRestore(t *testing.T) {
+	bin := buildBinary(t)
+
+	setupBrokenManaged := func(t *testing.T, env []string) (string, string, string) {
+		t.Helper()
+		var home, source string
+		for _, item := range env {
+			if strings.HasPrefix(item, "HOME=") {
+				home = strings.TrimPrefix(item, "HOME=")
+			}
+			if strings.HasPrefix(item, "XDG_DATA_HOME=") {
+				source = filepath.Join(strings.TrimPrefix(item, "XDG_DATA_HOME="), "teto", "files")
+			}
+		}
+		target := filepath.Join(home, ".config", "micro", "settings.json")
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(source, ".config", "micro", "settings.json"), target); err != nil {
+			t.Fatal(err)
+		}
+		return home, source, target
+	}
+
+	setupManagedRestore := func(t *testing.T, env []string, content string, mode os.FileMode) (string, string, string) {
+		t.Helper()
+		var home, source string
+		for _, item := range env {
+			if strings.HasPrefix(item, "HOME=") {
+				home = strings.TrimPrefix(item, "HOME=")
+			}
+			if strings.HasPrefix(item, "XDG_DATA_HOME=") {
+				source = filepath.Join(strings.TrimPrefix(item, "XDG_DATA_HOME="), "teto", "files")
+			}
+		}
+		rel := filepath.Join(".config", "micro", "settings.json")
+		sourceFile := filepath.Join(source, rel)
+		target := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(sourceFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(sourceFile, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(sourceFile, target); err != nil {
+			t.Fatal(err)
+		}
+		return home, source, target
+	}
+
+	t.Run("clean confirmation dry-run and yes lifecycle", func(t *testing.T) {
+		env, _, _, _ := planningEnv(t)
+		home, source, managed := setupBrokenManaged(t, env)
+		_ = home
+		_ = source
+		external := filepath.Join(filepath.Dir(home), ".oldrc")
+		if err := os.Symlink(filepath.Join(filepath.Dir(filepath.Dir(source)), "teto-old", "files", ".oldrc"), external); err != nil {
+			t.Fatal(err)
+		}
+
+		code, _, stderr := runTeto(t, bin, env, "clean", "--no-input")
+		if code != 1 {
+			t.Fatalf("clean --no-input exit=%d stderr=%q", code, stderr)
+		}
+		if !strings.Contains(stderr, "Rerun with --yes to remove them") {
+			t.Fatalf("missing --yes hint: %q", stderr)
+		}
+		if _, err := os.Lstat(managed); err != nil {
+			t.Fatalf("clean --no-input removed symlink: %v", err)
+		}
+
+		code, stdout, stderr := runTeto(t, bin, env, "clean", "--dry-run")
+		if code != 0 {
+			t.Fatalf("clean --dry-run exit=%d stderr=%q", code, stderr)
+		}
+		for _, want := range []string{"- clean", ".config/micro/settings.json", "broken managed symlink"} {
+			if !strings.Contains(stdout, want) {
+				t.Fatalf("clean --dry-run missing %q:\n%s", want, stdout)
+			}
+		}
+		if _, err := os.Lstat(managed); err != nil {
+			t.Fatalf("clean --dry-run removed symlink: %v", err)
+		}
+
+		code, stdout, stderr = runTeto(t, bin, env, "clean", "--yes")
+		if code != 0 {
+			t.Fatalf("clean --yes exit=%d stderr=%q", code, stderr)
+		}
+		if !strings.Contains(stdout, "- removed") || !strings.Contains(stdout, ".config/micro/settings.json") {
+			t.Fatalf("clean --yes output:\n%s", stdout)
+		}
+		if _, err := os.Lstat(managed); !os.IsNotExist(err) {
+			t.Fatalf("managed broken symlink remains: %v", err)
+		}
+		if _, err := os.Lstat(external); err != nil {
+			t.Fatalf("clean --yes touched teto-old broken symlink: %v", err)
+		}
+
+		code, stdout, stderr = runTeto(t, bin, env, "clean", "--no-input")
+		if code != 0 {
+			t.Fatalf("clean rerun exit=%d stderr=%q", code, stderr)
+		}
+		if !strings.Contains(stdout, "✓ Nothing to clean. No broken managed symlinks.") {
+			t.Fatalf("clean rerun output:\n%s", stdout)
+		}
+		if _, err := os.Lstat(external); err != nil {
+			t.Fatalf("clean rerun touched external broken symlink: %v", err)
+		}
+	})
+
+	t.Run("clean JSON is valid with empty stderr", func(t *testing.T) {
+		env, _, _, _ := planningEnv(t)
+		_, _, managed := setupBrokenManaged(t, env)
+		code, stdout, stderr := runTeto(t, bin, env, "clean", "--json", "--yes")
+		if code != 0 {
+			t.Fatalf("clean --json exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if stderr != "" {
+			t.Fatalf("clean --json stderr = %q", stderr)
+		}
+		var payload struct {
+			SchemaVersion int            `json:"schema_version"`
+			Summary       map[string]int `json:"summary"`
+			Actions       []struct {
+				Action string `json:"action"`
+				Source string `json:"source"`
+				Target string `json:"target"`
+				State  string `json:"state"`
+			} `json:"actions"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+			t.Fatalf("invalid clean JSON: %v\n%s", err, stdout)
+		}
+		if payload.SchemaVersion != 1 || len(payload.Actions) != 1 ||
+			payload.Actions[0].Action != "removed" ||
+			payload.Actions[0].Target != "~/.config/micro/settings.json" ||
+			payload.Actions[0].State != "broken_managed_symlink" {
+			t.Fatalf("unexpected clean JSON: %+v", payload)
+		}
+		if _, err := os.Lstat(managed); !os.IsNotExist(err) {
+			t.Fatalf("clean --json did not remove managed symlink: %v", err)
+		}
+	})
+
+	t.Run("restore dry-run, replace, source intact, and plan conflict", func(t *testing.T) {
+		env, _, _, _ := planningEnv(t)
+		content := "{\n  \"theme\": \"catppuccin\"\n}\n"
+		home, source, target := setupManagedRestore(t, env, content, 0o640)
+		_ = home
+		sourceFile := filepath.Join(source, ".config", "micro", "settings.json")
+
+		code, stdout, stderr := runTeto(t, bin, env, "restore", "--dry-run", "~/.config/micro/settings.json")
+		if code != 0 {
+			t.Fatalf("restore --dry-run exit=%d stderr=%q", code, stderr)
+		}
+		for _, want := range []string{"+ restore", ".config/micro/settings.json", "would copy from files/.config/micro/settings.json", "teto plan"} {
+			if !strings.Contains(stdout, want) {
+				t.Fatalf("restore --dry-run missing %q:\n%s", want, stdout)
+			}
+		}
+		if info, err := os.Lstat(target); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("restore --dry-run changed target: %v, %v", info, err)
+		}
+
+		code, stdout, stderr = runTeto(t, bin, env, "restore", "~/.config/micro/settings.json")
+		if code != 0 {
+			t.Fatalf("restore exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		for _, want := range []string{"✓ restored", ".config/micro/settings.json", "copied from files/.config/micro/settings.json"} {
+			if !strings.Contains(stdout, want) {
+				t.Fatalf("restore missing %q:\n%s", want, stdout)
+			}
+		}
+		info, err := os.Lstat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o640 {
+			t.Fatalf("restored target mode = %v", info.Mode())
+		}
+		data, err := os.ReadFile(target)
+		if err != nil || string(data) != content {
+			t.Fatalf("restored content = %q, %v", data, err)
+		}
+		sourceData, err := os.ReadFile(sourceFile)
+		if err != nil || string(sourceData) != content {
+			t.Fatalf("repo source changed: %q, %v", sourceData, err)
+		}
+		sourceInfo, err := os.Stat(sourceFile)
+		if err != nil || sourceInfo.Mode().Perm() != 0o640 {
+			t.Fatalf("repo source mode = %v, %v", sourceInfo.Mode().Perm(), err)
+		}
+
+		code, stdout, stderr = runTeto(t, bin, env, "plan")
+		if code != 3 {
+			t.Fatalf("plan after restore exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "! conflict") || !strings.Contains(stdout, ".config/micro/settings.json") {
+			t.Fatalf("plan after restore missing conflict:\n%s", stdout)
+		}
+	})
+
+	t.Run("restore refuses external overwrite and preserves file", func(t *testing.T) {
+		env, _, _, _ := planningEnv(t)
+		_, source, target := setupManagedRestore(t, env, "repo content", 0o640)
+		sourceFile := filepath.Join(source, ".config", "micro", "settings.json")
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte("edited by another app"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr := runTeto(t, bin, env, "restore", "~/.config/micro/settings.json")
+		if code != 1 {
+			t.Fatalf("restore refusal exit=%d stderr=%q", code, stderr)
+		}
+		if !strings.Contains(stderr, "regular file") {
+			t.Fatalf("restore refusal stderr missing reason: %q", stderr)
+		}
+		info, err := os.Lstat(target)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o600 {
+			t.Fatalf("external overwrite changed mode: %v, %v", info, err)
+		}
+		data, err := os.ReadFile(target)
+		if err != nil || string(data) != "edited by another app" {
+			t.Fatalf("external overwrite changed content: %q, %v", data, err)
+		}
+		if sourceData, err := os.ReadFile(sourceFile); err != nil || string(sourceData) != "repo content" {
+			t.Fatalf("repo source changed: %q, %v", sourceData, err)
+		}
+	})
+
+	t.Run("restore JSON is valid with empty stderr", func(t *testing.T) {
+		env, _, _, _ := planningEnv(t)
+		_, _, target := setupManagedRestore(t, env, "repo content", 0o644)
+		code, stdout, stderr := runTeto(t, bin, env, "restore", "--json", "~/.config/micro/settings.json")
+		if code != 0 {
+			t.Fatalf("restore --json exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if stderr != "" {
+			t.Fatalf("restore --json stderr = %q", stderr)
+		}
+		var payload struct {
+			SchemaVersion int            `json:"schema_version"`
+			Summary       map[string]int `json:"summary"`
+			Actions       []struct {
+				Action string `json:"action"`
+				Source string `json:"source"`
+				Target string `json:"target"`
+				State  string `json:"state"`
+			} `json:"actions"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+			t.Fatalf("invalid restore JSON: %v\n%s", err, stdout)
+		}
+		if payload.SchemaVersion != 1 || len(payload.Actions) != 1 ||
+			payload.Actions[0].Action != "restored" ||
+			payload.Actions[0].Target != "~/.config/micro/settings.json" {
+			t.Fatalf("unexpected restore JSON: %+v", payload)
+		}
+		if info, err := os.Lstat(target); err != nil || info.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("restore --json target still symlink: %v, %v", info, err)
 		}
 	})
 }
