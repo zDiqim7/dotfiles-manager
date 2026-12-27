@@ -103,18 +103,34 @@ Unknown TOML keys emit a warning on `stderr`.
 
 ### Shell Completions
 
-```sh
-# Fish
+Create the completion directory first if it does not exist, then generate the script and restart your shell:
+
+**Fish:**
+
+```fish
+mkdir -p ~/.config/fish/completions
 teto completion fish > ~/.config/fish/completions/teto.fish
+```
 
-# Bash
+**Bash:**
+
+```bash
+mkdir -p ~/.local/share/bash-completion/completions
 teto completion bash > ~/.local/share/bash-completion/completions/teto
+```
 
-# Zsh
-teto completion zsh > ~/.zfunc/_teto
+**Zsh:**
 
-# PowerShell (e.g. under WSL or cross-shell use)
-teto completion powershell > teto.ps1
+```zsh
+mkdir -p ~/.zsh/completions
+teto completion zsh > ~/.zsh/completions/_teto
+```
+
+If `~/.zsh/completions` is not yet in your `fpath`, add this to `~/.zshrc`:
+
+```zsh
+fpath=(~/.zsh/completions $fpath)
+autoload -U compinit && compinit
 ```
 
 ## Quickstart
